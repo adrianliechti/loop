@@ -221,7 +221,7 @@ func (c *Gateway) listTunnels(ctx context.Context) ([]*forward.Tunnel, error) {
 
 		service, ok := findService(services, addr)
 
-		if !ok {
+		if !ok || len(service.Spec.Selector) == 0 {
 			continue
 		}
 
