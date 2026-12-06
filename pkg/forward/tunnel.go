@@ -29,6 +29,7 @@ type Tunnel struct {
 	hosts   []string
 
 	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func NewTunnel(client kubernetes.Client, namespace, name, address string, ports map[int]int, hosts []string) *Tunnel {
@@ -63,10 +64,16 @@ func (t *Tunnel) Start(ctx context.Context) error {
 	ctx, t.cancel = context.WithCancel(ctx)
 
 	if err := system.AliasIP(ctx, t.address); err != nil {
+		t.stop()
 		return err
 	}
 
+	done := make(chan struct{})
+	t.done = done
+
 	go func() {
+		defer close(done)
+
 		if err := t.client.PodPortForward(ctx, t.namespace, t.name, t.address, t.ports, nil); err != nil {
 			slog.ErrorContext(ctx, "failed to forward", "address", t.address, "ports", t.ports, "error", err)
 		}
@@ -92,6 +99,12 @@ func (t *Tunnel) stop() {
 // same hosts and port mappings — i.e. whether the running goroutine is still
 // correct for the new desired state.
 func (t *Tunnel) equivalent(o *Tunnel) bool {
+	select {
+	case <-t.done:
+		return false
+	default:
+	}
+
 	if t.namespace != o.namespace || t.name != o.name {
 		return false
 	}
