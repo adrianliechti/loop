@@ -82,10 +82,26 @@ func (r *Registry) Run(ctx context.Context, list func(ctx context.Context) ([]*T
 }
 
 func (r *Registry) refresh(ctx context.Context, list func(ctx context.Context) ([]*Tunnel, error)) error {
-	desired, err := list(ctx)
+	listed, err := list(ctx)
 
 	if err != nil {
 		return err
+	}
+
+	// A tunnel with no ports can never come up: the port-forward is rejected
+	// outright ("you must specify at least 1 port"). This happens whenever a
+	// service's ports resolve to nothing on the selected pod, typically a named
+	// targetPort the container no longer declares. Such a service is not
+	// reachable in-cluster either, so it is dropped here rather than started
+	// and left failing (and holding a loopback alias and hosts entry) forever.
+	desired := make([]*Tunnel, 0, len(listed))
+
+	for _, t := range listed {
+		if len(t.ports) == 0 {
+			continue
+		}
+
+		desired = append(desired, t)
 	}
 
 	var result error
