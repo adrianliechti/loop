@@ -49,7 +49,7 @@ func New(client kubernetes.Client, options GatewayOptions) (*Gateway, error) {
 		return nil, err
 	}
 
-	return &Gateway{
+	g := &Gateway{
 		client:  client,
 		options: options,
 
@@ -59,7 +59,16 @@ func New(client kubernetes.Client, options GatewayOptions) (*Gateway, error) {
 		gateways:   forward.NewStore[gatewayv1.Gateway](),
 		httproutes: forward.NewStore[gatewayv1.HTTPRoute](),
 		ingresses:  forward.NewStore[networkingv1.Ingress](),
-	}, nil
+	}
+
+	// Pods are not watched here (they are listed on demand per refresh), so
+	// pod replacement is still picked up by the refresh interval.
+	g.services.OnChange(registry.Trigger)
+	g.gateways.OnChange(registry.Trigger)
+	g.httproutes.OnChange(registry.Trigger)
+	g.ingresses.OnChange(registry.Trigger)
+
+	return g, nil
 }
 
 func (c *Gateway) Start(ctx context.Context) error {

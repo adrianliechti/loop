@@ -7,17 +7,26 @@ package forward
 import (
 	"context"
 	"crypto/md5"
+	"errors"
 	"io"
 	"log/slog"
 	"maps"
 	"net"
 	"slices"
+	"strconv"
+	"sync"
 
 	"github.com/adrianliechti/loop/pkg/kubernetes"
 	"github.com/adrianliechti/loop/pkg/system"
+
+	"k8s.io/streaming/pkg/httpstream"
 )
 
 // Tunnel forwards a set of ports on a dedicated loopback address to a pod.
+//
+// The tunnel owns its listeners for its whole lifetime. The connection to the
+// API server behind them is managed by a session and is replaced as needed,
+// so a dropped or failing upstream connection never closes the local ports.
 type Tunnel struct {
 	client kubernetes.Client
 
@@ -28,12 +37,25 @@ type Tunnel struct {
 	ports   map[int]int
 	hosts   []string
 
-	cancel context.CancelFunc
-	done   chan struct{}
+	// dial opens the multiplexed connection to the pod; tests replace it.
+	dial func() (httpstream.Connection, error)
+
+	cancel    context.CancelFunc
+	listeners []net.Listener
+	session   *session
+
+	done     chan struct{}
+	doneOnce *sync.Once
 }
 
+// aliasIP and unaliasIP are variables so tests can run without root.
+var (
+	aliasIP   = system.AliasIP
+	unaliasIP = system.UnaliasIP
+)
+
 func NewTunnel(client kubernetes.Client, namespace, name, address string, ports map[int]int, hosts []string) *Tunnel {
-	return &Tunnel{
+	t := &Tunnel{
 		client: client,
 
 		namespace: namespace,
@@ -43,6 +65,10 @@ func NewTunnel(client kubernetes.Client, namespace, name, address string, ports 
 		ports:   ports,
 		hosts:   hosts,
 	}
+
+	t.dial = t.dialPod
+
+	return t
 }
 
 func (t *Tunnel) Address() string {
@@ -58,41 +84,156 @@ func (t *Tunnel) AddHost(host string) {
 	t.hosts = append(t.hosts, host)
 }
 
-func (t *Tunnel) Start(ctx context.Context) error {
-	t.stop()
+func (t *Tunnel) dialPod() (httpstream.Connection, error) {
+	dialer, err := t.client.PodDialer(t.namespace, t.name)
 
-	ctx, t.cancel = context.WithCancel(ctx)
-
-	if err := system.AliasIP(ctx, t.address); err != nil {
-		t.stop()
-		return err
+	if err != nil {
+		return nil, err
 	}
 
-	done := make(chan struct{})
-	t.done = done
+	conn, _, err := dialer.Dial(portForwardProtocol)
 
+	return conn, err
+}
+
+// Start aliases the address and opens a listener for every port. The upstream
+// connection is dialed lazily, by the first local connection.
+func (t *Tunnel) Start(ctx context.Context) error {
+	t.Stop()
+
+	// A replaced tunnel hands its address over without removing the alias, so
+	// it may still be configured; only add it when it is missing.
+	if !hasAddress(t.address) {
+		if err := aliasIP(ctx, t.address); err != nil {
+			return err
+		}
+	}
+
+	listeners := make([]net.Listener, 0, len(t.ports))
+
+	for _, local := range slices.Sorted(maps.Keys(t.ports)) {
+		l, err := net.Listen("tcp", net.JoinHostPort(t.address, strconv.Itoa(local)))
+
+		if err != nil {
+			for _, l := range listeners {
+				l.Close()
+			}
+
+			return err
+		}
+
+		listeners = append(listeners, l)
+	}
+
+	sess := newSession(t.dial, slog.Default().With("namespace", t.namespace, "pod", t.name, "address", t.address))
+
+	listenCtx, cancel := context.WithCancel(ctx)
+
+	t.cancel = cancel
+	t.listeners = listeners
+	t.session = sess
+	t.done = make(chan struct{})
+	t.doneOnce = &sync.Once{}
+
+	done, doneOnce := t.done, t.doneOnce
+
+	for _, l := range listeners {
+		_, port, _ := net.SplitHostPort(l.Addr().String())
+		local, _ := strconv.Atoi(port)
+
+		go t.accept(listenCtx, l, sess, t.ports[local], func() {
+			doneOnce.Do(func() { close(done) })
+		})
+	}
+
+	// The parent context ending means the whole registry is shutting down:
+	// cut any connections a handed-off tunnel is still draining.
 	go func() {
-		defer close(done)
-
-		if err := t.client.PodPortForward(ctx, t.namespace, t.name, t.address, t.ports, nil); err != nil {
-			slog.ErrorContext(ctx, "failed to forward", "address", t.address, "ports", t.ports, "error", err)
+		select {
+		case <-ctx.Done():
+			sess.close()
+		case <-sess.finished:
 		}
 	}()
 
 	return nil
 }
 
-func (t *Tunnel) Stop() error {
-	t.stop()
+func (t *Tunnel) accept(ctx context.Context, l net.Listener, sess *session, remote int, failed func()) {
+	for {
+		conn, err := l.Accept()
 
-	return system.UnaliasIP(context.Background(), t.address)
+		if err != nil {
+			// Closed by Stop or handOff: the expected way out.
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+
+			slog.Error("tunnel listener failed", "address", t.address, "error", err)
+			failed()
+
+			return
+		}
+
+		go sess.serve(conn, remote)
+	}
 }
 
-func (t *Tunnel) stop() {
-	if t.cancel != nil {
-		t.cancel()
-		t.cancel = nil
+// Stop closes the listeners, cuts every connection and removes the alias.
+func (t *Tunnel) Stop() error {
+	if !t.closeListeners() {
+		return nil
 	}
+
+	t.session.close()
+
+	return unaliasIP(context.Background(), t.address)
+}
+
+// handOff closes the listeners so a successor tunnel can bind the same
+// address, but keeps the alias and lets running connections finish on the
+// old pod instead of cutting them.
+func (t *Tunnel) handOff() {
+	if !t.closeListeners() {
+		return
+	}
+
+	t.session.drain()
+}
+
+func (t *Tunnel) closeListeners() bool {
+	if t.cancel == nil {
+		return false
+	}
+
+	t.cancel()
+	t.cancel = nil
+
+	for _, l := range t.listeners {
+		l.Close()
+	}
+
+	t.listeners = nil
+
+	return true
+}
+
+func hasAddress(address string) bool {
+	ip := net.ParseIP(address)
+
+	addrs, err := net.InterfaceAddrs()
+
+	if err != nil || ip == nil {
+		return false
+	}
+
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.Equal(ip) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // equivalent reports whether two tunnels target the same workload with the

@@ -68,6 +68,13 @@ func (c *client) PodPortForward(ctx context.Context, namespace, name, address st
 	return forwarder.ForwardPorts()
 }
 
+// PodDialer returns a dialer for the pod's port-forward endpoint, for callers
+// that manage the multiplexed connection and its streams themselves instead
+// of going through PodPortForward.
+func (c *client) PodDialer(namespace, name string) (httpstream.Dialer, error) {
+	return c.createDialer(namespace, name)
+}
+
 func (c *client) createDialer(namespace, name string) (httpstream.Dialer, error) {
 	path := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/portforward", namespace, name)
 
