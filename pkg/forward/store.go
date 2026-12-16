@@ -26,6 +26,8 @@ type object[T any] interface {
 type Store[T any] struct {
 	mu    sync.Mutex
 	items map[string]T
+
+	onChange func()
 }
 
 func NewStore[T any]() *Store[T] {
@@ -47,18 +49,35 @@ func (s *Store[T]) List() []T {
 	return items
 }
 
-func (s *Store[T]) set(key string, item T) {
+// OnChange registers fn to run after every change to the store. It is called
+// from informer goroutines, so it must not block.
+func (s *Store[T]) OnChange(fn func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.onChange = fn
+}
+
+func (s *Store[T]) set(key string, item T) {
+	s.mu.Lock()
 	s.items[key] = item
+	fn := s.onChange
+	s.mu.Unlock()
+
+	if fn != nil {
+		fn()
+	}
 }
 
 func (s *Store[T]) delete(key string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	delete(s.items, key)
+	fn := s.onChange
+	s.mu.Unlock()
+
+	if fn != nil {
+		fn()
+	}
 }
 
 // Watch keeps the store up to date from an informer that runs until ctx is

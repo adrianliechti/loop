@@ -15,6 +15,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	"k8s.io/streaming/pkg/httpstream"
 
 	gateway "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
 	gatewayv1 "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned/typed/apis/v1"
@@ -53,6 +54,7 @@ type Client interface {
 	PodAttach(ctx context.Context, namespace, name, container string, tty bool, stdin io.Reader, stdout, stderr io.Writer) error
 	PodLogs(ctx context.Context, namespace, name, container string, out io.Writer, follow bool) error
 	PodPortForward(ctx context.Context, namespace, name, address string, ports map[int]int, readyChan chan struct{}) error
+	PodDialer(namespace, name string) (httpstream.Dialer, error)
 
 	WaitForPod(ctx context.Context, namespace, name string) (*corev1.Pod, error)
 	WaitForService(ctx context.Context, namespace, name string) (*corev1.Service, error)

@@ -44,7 +44,7 @@ func New(client kubernetes.Client, options CatapultOptions) (*Catapult, error) {
 		return nil, err
 	}
 
-	return &Catapult{
+	c := &Catapult{
 		client:  client,
 		options: options,
 
@@ -52,7 +52,14 @@ func New(client kubernetes.Client, options CatapultOptions) (*Catapult, error) {
 
 		pods:     forward.NewStore[corev1.Pod](),
 		services: forward.NewStore[corev1.Service](),
-	}, nil
+	}
+
+	// React to rollouts right away: a pod entering termination or a new one
+	// becoming ready moves the tunnel without waiting for the next interval.
+	c.pods.OnChange(registry.Trigger)
+	c.services.OnChange(registry.Trigger)
+
+	return c, nil
 }
 
 func (c *Catapult) Start(ctx context.Context) error {
