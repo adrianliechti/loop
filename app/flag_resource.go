@@ -12,7 +12,8 @@ var ContainerFlag = &cli.StringFlag{
 }
 
 func Container(ctx context.Context, cmd *cli.Command) string {
-	return cmd.String(ContainerFlag.Name)
+	container, _ := ContainerFlag.Lookup(cmd)
+	return container
 }
 
 var NamespaceFlag = &cli.StringFlag{
@@ -21,7 +22,8 @@ var NamespaceFlag = &cli.StringFlag{
 }
 
 func Namespace(ctx context.Context, cmd *cli.Command) string {
-	return cmd.String(NamespaceFlag.Name)
+	namespace, _ := NamespaceFlag.Lookup(cmd)
+	return namespace
 }
 
 var NamespacesFlag = &cli.StringSliceFlag{
@@ -30,7 +32,8 @@ var NamespacesFlag = &cli.StringSliceFlag{
 }
 
 func Namespaces(ctx context.Context, cmd *cli.Command) []string {
-	return cmd.StringSlice(NamespacesFlag.Name)
+	namespaces, _ := NamespacesFlag.Lookup(cmd)
+	return namespaces
 }
 
 var ScopeFlag = &cli.StringFlag{
@@ -39,5 +42,6 @@ var ScopeFlag = &cli.StringFlag{
 }
 
 func Scope(ctx context.Context, cmd *cli.Command) string {
-	return cmd.String(ScopeFlag.Name)
+	scope, _ := ScopeFlag.Lookup(cmd)
+	return scope
 }

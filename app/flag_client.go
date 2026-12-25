@@ -17,7 +17,7 @@ func Client(ctx context.Context, cmd *cli.Command) (kubernetes.Client, error) {
 }
 
 func ClientWithContext(ctx context.Context, cmd *cli.Command, context string) (kubernetes.Client, error) {
-	kubeconfig := cmd.String(KubeconfigFlag.Name)
+	kubeconfig, _ := KubeconfigFlag.Lookup(cmd)
 
 	return kubernetes.NewFromFile(kubeconfig, context)
 }

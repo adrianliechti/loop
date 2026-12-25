@@ -41,6 +41,6 @@ func selectInstance(ctx context.Context, client kubernetes.Client, namespace str
 		items = append(items, c.Name)
 	}
 
-	_, name := cli.MustSelect("Daemon", items)
-	return name, nil
+	_, name, err := cli.Select("Daemon", items)
+	return name, err
 }
