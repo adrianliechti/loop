@@ -17,6 +17,8 @@ var CommandCreate = &cli.Command{
 	Name:  "create",
 	Usage: "create a new Docker instance",
 
+	ArgsUsage: "[NAME]",
+
 	Flags: []cli.Flag{
 		app.NamespaceFlag,
 

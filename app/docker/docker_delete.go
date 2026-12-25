@@ -12,6 +12,8 @@ var CommandDelete = &cli.Command{
 	Name:  "delete",
 	Usage: "delete a Docker instance",
 
+	ArgsUsage: "[NAME]",
+
 	Flags: []cli.Flag{
 		app.NamespaceFlag,
 	},

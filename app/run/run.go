@@ -18,6 +18,8 @@ var Command = &cli.Command{
 	Name:  "run",
 	Usage: "run cluster container",
 
+	ArgsUsage: "IMAGE",
+
 	Flags: []cli.Flag{
 		app.NamespaceFlag,
 

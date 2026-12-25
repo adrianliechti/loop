@@ -12,6 +12,8 @@ var CommandConnect = &cli.Command{
 	Name:  "connect",
 	Usage: "connect to an existing Docker instance",
 
+	ArgsUsage: "[NAME]",
+
 	Flags: []cli.Flag{
 		app.NamespaceFlag,
 	},

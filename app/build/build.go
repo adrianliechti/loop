@@ -12,6 +12,8 @@ var Command = &cli.Command{
 	Name:  "build",
 	Usage: "build image on cluster",
 
+	ArgsUsage: "[PATH]",
+
 	Flags: []cli.Flag{
 		app.NamespaceFlag,
 
