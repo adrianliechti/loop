@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/adrianliechti/go-cli"
+	"github.com/adrianliechti/go-cli/shlex"
 	"github.com/adrianliechti/loop/pkg/docker"
 	"github.com/adrianliechti/loop/pkg/kubernetes"
 	"github.com/adrianliechti/loop/pkg/sftp"
@@ -367,9 +368,9 @@ func connectTunnel(ctx context.Context, client kubernetes.Client, pod *corev1.Po
 
 			mountCommands = append(mountCommands, fmt.Sprintf(
 				"mkdir -p %s && sshfs -o allow_other -p 2222 root@localhost:%s %s",
-				shellQuote(targetPath),
-				shellQuote(sourcePath),
-				shellQuote(targetPath),
+				shlex.Quote(targetPath),
+				shlex.Quote(sourcePath),
+				shlex.Quote(targetPath),
 			))
 		}
 
@@ -384,7 +385,7 @@ func connectTunnel(ctx context.Context, client kubernetes.Client, pod *corev1.Po
 		}
 
 		marker := "/tmp/loop-mounted"
-		cmd := strings.Join(mountCommands, " && ") + " && touch " + shellQuote(marker) + " && /bin/sleep infinity"
+		cmd := strings.Join(mountCommands, " && ") + " && touch " + shlex.Quote(marker) + " && /bin/sleep infinity"
 
 		c := ssh.New(addr,
 			ssh.WithRemotePortForward(ssh.PortForward{LocalPort: sftpPort, RemotePort: 2222}),
@@ -422,13 +423,6 @@ func connectTunnel(ctx context.Context, client kubernetes.Client, pod *corev1.Po
 	<-ctx.Done()
 
 	return nil
-}
-
-// shellQuote single-quotes s for safe inclusion in a /bin/sh command line.
-// Embedded single quotes are escaped by ending the quoted string,
-// emitting an escaped quote, and reopening it.
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // waitForMount polls the pod for marker until it exists (sshfs has mounted)

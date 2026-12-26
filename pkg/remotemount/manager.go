@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/adrianliechti/go-cli/shlex"
 	"github.com/adrianliechti/loop/pkg/sftp"
 	"github.com/adrianliechti/loop/pkg/ssh"
 	"github.com/adrianliechti/loop/pkg/system"
@@ -115,8 +116,8 @@ func (m *Manager) Close() {
 }
 
 func cleanupCommand(state *mountState) string {
-	dir := shellQuote(state.remoteRoot)
-	marker := shellQuote(state.marker)
+	dir := shlex.Quote(state.remoteRoot)
+	marker := shlex.Quote(state.marker)
 
 	return fmt.Sprintf("fusermount -uz %[1]s 2>/dev/null; umount -l %[1]s 2>/dev/null; rm -f %[2]s", dir, marker)
 }
@@ -337,9 +338,9 @@ func (m *Manager) establish(ctx context.Context, localRoot string, state *mountS
 	// make every new mount fail with "Transport endpoint is not connected".
 	cmd := fmt.Sprintf(
 		"fusermount -uz %[1]s 2>/dev/null; umount -l %[1]s 2>/dev/null; mkdir -p %[1]s && sshfs -o allow_other -p %[2]d root@localhost:/ %[1]s && touch %[3]s && /bin/sleep infinity",
-		shellQuote(remoteRoot),
+		shlex.Quote(remoteRoot),
 		remotePort,
-		shellQuote(state.marker),
+		shlex.Quote(state.marker),
 	)
 
 	client := ssh.New(m.sshAddr,
@@ -383,7 +384,7 @@ func (m *Manager) waitForMarker(ctx context.Context, marker string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	cmd := fmt.Sprintf("i=0; while [ $i -lt 60 ]; do [ -f %s ] && exit 0; i=$((i+1)); sleep 0.5; done; exit 1", shellQuote(marker))
+	cmd := fmt.Sprintf("i=0; while [ $i -lt 60 ]; do [ -f %s ] && exit 0; i=$((i+1)); sleep 0.5; done; exit 1", shlex.Quote(marker))
 
 	client := ssh.New(m.sshAddr, ssh.WithCommand(cmd), ssh.WithStderr(io.Discard), ssh.WithStdout(io.Discard))
 
@@ -423,8 +424,4 @@ func startSFTPServer(ctx context.Context, port int, root string) error {
 	}()
 
 	return nil
-}
-
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
