@@ -206,7 +206,7 @@ func (s *session) serve(conn net.Conn, remotePort int) {
 	// change, laptop sleep, API server restart): stream setup fails on it
 	// without anything having been sent, so the connection goes through a
 	// freshly dialed one instead of being refused.
-	for attempt := 0; attempt < 2; attempt++ {
+	for range 2 {
 		u, requestID, err := s.acquire()
 
 		if err != nil {

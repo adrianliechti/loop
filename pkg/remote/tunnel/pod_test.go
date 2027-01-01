@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/adrianliechti/loop/pkg/kubernetes"
-	"github.com/adrianliechti/loop/pkg/ssh"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -73,7 +72,7 @@ func TestRunOnCreateCustomizesPod(t *testing.T) {
 	}
 
 	err := Run(ctx, client, &RunOptions{
-		Forwards: []ssh.PortForward{{RemoteAddr: "db.internal", RemotePort: 5432}},
+		Forwards: []Forward{{RemoteAddr: "db.internal", RemotePort: 5432}},
 		OnCreate: func(ctx context.Context, gotClient kubernetes.Client, pod *corev1.Pod) error {
 			hookCalled = true
 
@@ -117,7 +116,7 @@ func TestRunOnCreateError(t *testing.T) {
 	hookErr := errors.New("cannot customize pod")
 
 	err := Run(context.Background(), client, &RunOptions{
-		Forwards: []ssh.PortForward{{RemoteAddr: "db.internal", RemotePort: 5432}},
+		Forwards: []Forward{{RemoteAddr: "db.internal", RemotePort: 5432}},
 		OnCreate: func(context.Context, kubernetes.Client, *corev1.Pod) error {
 			return hookErr
 		},
@@ -139,7 +138,7 @@ func TestRunOnCreateDoesNotDeleteExistingPod(t *testing.T) {
 	client := &podTestClient{core: clientset.CoreV1()}
 
 	err := Run(ctx, client, &RunOptions{
-		Forwards: []ssh.PortForward{{RemoteAddr: "db.internal", RemotePort: 5432}},
+		Forwards: []Forward{{RemoteAddr: "db.internal", RemotePort: 5432}},
 		OnCreate: func(_ context.Context, _ kubernetes.Client, pod *corev1.Pod) error {
 			pod.Name = existing.Name
 			return nil
@@ -161,7 +160,7 @@ func TestRunViaExecSkipsOnCreate(t *testing.T) {
 
 	err := Run(context.Background(), client, &RunOptions{
 		Pod:      "missing",
-		Forwards: []ssh.PortForward{{RemoteAddr: "db.internal", RemotePort: 5432}},
+		Forwards: []Forward{{RemoteAddr: "db.internal", RemotePort: 5432}},
 		OnCreate: func(context.Context, kubernetes.Client, *corev1.Pod) error {
 			t.Fatal("OnCreate must not run when tunneling through an existing pod")
 			return nil

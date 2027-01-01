@@ -22,12 +22,9 @@ var Command = &cli.Command{
 		app.NamespacesFlag,
 	},
 
+	ValidateArgs: cli.ExactArgs(0),
+
 	Action: func(ctx context.Context, cmd *cli.Command) error {
-		client := app.MustClient(ctx, cmd)
-
-		scope := app.Scope(ctx, cmd)
-		namespaces := app.Namespaces(ctx, cmd)
-
 		elevated, err := system.IsElevated()
 
 		if err != nil {
@@ -35,10 +32,20 @@ var Command = &cli.Command{
 		}
 
 		if !elevated {
-			cli.Fatal("This command must be run as root!")
+			return errors.New("this command must be run as root")
 		}
 
-		return Connect(ctx, client, namespaces, scope)
+		client, err := app.Client(cmd)
+
+		if err != nil {
+			return err
+		}
+
+		if err := Connect(ctx, client, app.Namespaces(cmd), app.Scope(cmd)); ctx.Err() == nil {
+			return err
+		}
+
+		return nil
 	},
 }
 
@@ -51,19 +58,24 @@ func Connect(ctx context.Context, client kubernetes.Client, namespaces []string,
 		scope = client.Namespace()
 	}
 
+	logger := slog.Default()
+
+	added := func(address string, hosts []string, ports []int) {
+		logger.InfoContext(ctx, "adding tunnel", "address", address, "hosts", hosts, "ports", ports)
+	}
+
+	removed := func(address string, hosts []string, ports []int) {
+		logger.InfoContext(ctx, "removing tunnel", "address", address, "hosts", hosts, "ports", ports)
+	}
+
 	catapult, err := catapult.New(client, catapult.CatapultOptions{
 		Scope:      scope,
 		Namespaces: namespaces,
 
-		Logger: slog.Default(),
+		Logger: logger,
 
-		AddFunc: func(address string, hosts []string, ports []int) {
-			slog.InfoContext(ctx, "adding tunnel", "address", address, "hosts", hosts, "ports", ports)
-		},
-
-		DeleteFunc: func(address string, hosts []string, ports []int) {
-			slog.InfoContext(ctx, "removing tunnel", "address", address, "hosts", hosts, "ports", ports)
-		},
+		AddFunc:    added,
+		DeleteFunc: removed,
 	})
 
 	if err != nil {
@@ -73,15 +85,10 @@ func Connect(ctx context.Context, client kubernetes.Client, namespaces []string,
 	gateway, err := gateway.New(client, gateway.GatewayOptions{
 		Namespaces: namespaces,
 
-		Logger: slog.Default(),
+		Logger: logger,
 
-		AddFunc: func(address string, hosts []string, ports []int) {
-			slog.InfoContext(ctx, "adding tunnel", "address", address, "hosts", hosts, "ports", ports)
-		},
-
-		DeleteFunc: func(address string, hosts []string, ports []int) {
-			slog.InfoContext(ctx, "removing tunnel", "address", address, "hosts", hosts, "ports", ports)
-		},
+		AddFunc:    added,
+		DeleteFunc: removed,
 	})
 
 	if err != nil {

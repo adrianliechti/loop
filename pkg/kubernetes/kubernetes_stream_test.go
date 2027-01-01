@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,9 @@ func TestStreamTerminalSizeQueue(t *testing.T) {
 		t.Skip("requires a pseudo-terminal")
 	}
 	master, slave, err := pty.Open()
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip(err)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,5 +83,25 @@ func TestStreamTerminalSizeQueue(t *testing.T) {
 			t.Error("stream left a blocked resize watcher")
 		}
 		cancel()
+	}
+}
+
+type fileWrapper struct{ io.Writer }
+
+func (fileWrapper) File() *os.File { return os.Stdout }
+
+func TestTerminalOf(t *testing.T) {
+	for _, tt := range []struct {
+		stream any
+		want   *os.File
+	}{
+		{os.Stderr, os.Stderr},
+		{fileWrapper{}, os.Stdout},
+		{new(strings.Builder), nil},
+		{nil, nil},
+	} {
+		if got := terminalOf(tt.stream); got != tt.want {
+			t.Errorf("got %v for %T", got, tt.stream)
+		}
 	}
 }

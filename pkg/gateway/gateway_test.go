@@ -3,8 +3,6 @@ package gateway
 import (
 	"testing"
 
-	"github.com/adrianliechti/loop/pkg/kubernetes"
-
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
@@ -15,7 +13,7 @@ func parentStatus(namespace, name string, accepted metav1.ConditionStatus) gatew
 	}
 
 	if namespace != "" {
-		ref.Namespace = kubernetes.Ptr(gatewayv1.Namespace(namespace))
+		ref.Namespace = new(gatewayv1.Namespace(namespace))
 	}
 
 	return gatewayv1.RouteParentStatus{
@@ -146,8 +144,8 @@ func address(t *gatewayv1.AddressType, value string) gatewayv1.GatewayStatusAddr
 }
 
 func TestGatewayAddress(t *testing.T) {
-	ipType := kubernetes.Ptr(gatewayv1.IPAddressType)
-	hostnameType := kubernetes.Ptr(gatewayv1.HostnameAddressType)
+	ipType := new(gatewayv1.IPAddressType)
+	hostnameType := new(gatewayv1.HostnameAddressType)
 
 	tests := []struct {
 		name    string

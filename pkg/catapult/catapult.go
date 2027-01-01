@@ -2,7 +2,6 @@ package catapult
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 
 	"github.com/adrianliechti/loop/pkg/forward"
@@ -98,13 +97,19 @@ func (c *Catapult) listTunnels(context.Context) ([]*forward.Tunnel, error) {
 		matching := selectPods(allPods, service.Namespace, labels.SelectorFromSet(service.Spec.Selector))
 
 		if service.Spec.ClusterIP == corev1.ClusterIPNone {
+			selected, _ := kubernetes.SelectPod(matching)
+
 			for _, pod := range matching {
-				hosts := []string{
-					fmt.Sprintf("%s.%s.%s.svc.cluster.local", pod.Name, service.Name, service.Namespace),
+				hosts := c.hosts(pod.Name+"."+service.Name, service.Namespace)
+
+				// The service itself resolves to all of its pods; a local address
+				// leads to one, so pick it like for any other service.
+				if pod.Name == selected.Name {
+					hosts = append(hosts, c.hosts(service.Name, service.Namespace)...)
 				}
 
-				address := forward.MapAddress(addressGroup, hosts[0])
-				ports := kubernetes.ServicePortMap(service, pod.Spec.Containers...)
+				address := forward.MapAddress(addressGroup, clusterHost(pod.Name+"."+service.Name, service.Namespace))
+				ports := kubernetes.ServicePortMap(service, kubernetes.PodContainers(pod)...)
 
 				tunnels = append(tunnels, forward.NewTunnel(c.client, pod.Namespace, pod.Name, address, ports, hosts))
 			}
@@ -118,22 +123,36 @@ func (c *Catapult) listTunnels(context.Context) ([]*forward.Tunnel, error) {
 			continue
 		}
 
-		hosts := []string{
-			fmt.Sprintf("%s.%s", service.Name, service.Namespace),
-			fmt.Sprintf("%s.%s.svc.cluster.local", service.Name, service.Namespace),
-		}
-
-		if service.Namespace == c.options.Scope {
-			hosts = append([]string{service.Name}, hosts...)
-		}
+		hosts := c.hosts(service.Name, service.Namespace)
 
 		address := forward.MapAddress(addressGroup, service.Spec.ClusterIP)
-		ports := kubernetes.ServicePortMap(service, pod.Spec.Containers...)
+		ports := kubernetes.ServicePortMap(service, kubernetes.PodContainers(pod)...)
 
 		tunnels = append(tunnels, forward.NewTunnel(c.client, pod.Namespace, pod.Name, address, ports, hosts))
 	}
 
 	return tunnels, nil
+}
+
+// hosts returns the names that resolve to a service (or a pod of a headless
+// one) inside the cluster. The bare name only works within a namespace, which
+// is the one in scope here.
+func (c *Catapult) hosts(name, namespace string) []string {
+	hosts := []string{
+		name + "." + namespace,
+		name + "." + namespace + ".svc",
+		clusterHost(name, namespace),
+	}
+
+	if namespace == c.options.Scope {
+		hosts = append([]string{name}, hosts...)
+	}
+
+	return hosts
+}
+
+func clusterHost(name, namespace string) string {
+	return name + "." + namespace + ".svc.cluster.local"
 }
 
 func (c *Catapult) watchPods(ctx context.Context, namespace string) error {

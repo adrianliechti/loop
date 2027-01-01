@@ -5,20 +5,11 @@ import (
 	"net/url"
 	"strings"
 
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/transport"
 )
 
-// ensureScheme returns host with an https:// scheme prepended if no scheme is
-// present. rest.Config.Host can be a bare "host:port" (e.g. "localhost:6443"),
-// which url.Parse would otherwise mis-parse as scheme="localhost".
-func ensureScheme(host string) string {
-	if strings.Contains(host, "://") {
-		return host
-	}
-
-	return "https://" + host
-}
-
+// Credentials are what other tools need to talk to the API server.
 type Credentials struct {
 	Host string
 	Port string
@@ -33,31 +24,31 @@ type Credentials struct {
 }
 
 func (c *client) Credentials() (*Credentials, error) {
-	rc := c.Config()
+	rc := rest.CopyConfig(c.Config())
 
-	u, err := url.Parse(ensureScheme(rc.Host))
+	// Certificates may be given as files as well.
+	if err := rest.LoadTLSFiles(rc); err != nil {
+		return nil, err
+	}
+
+	u, _, err := rest.DefaultServerUrlFor(rc)
 
 	if err != nil {
 		return nil, err
 	}
 
-	host := u.Hostname()
 	port := u.Port()
-
-	if host == "" {
-		host = "localhost"
-	}
 
 	if port == "" {
 		port = "443"
-	}
 
-	if rc.APIPath != "" {
-		u = u.JoinPath(rc.APIPath)
+		if u.Scheme == "http" {
+			port = "80"
+		}
 	}
 
 	result := &Credentials{
-		Host: host,
+		Host: u.Hostname(),
 		Port: port,
 
 		URL: u,
@@ -73,15 +64,15 @@ func (c *client) Credentials() (*Credentials, error) {
 		return nil, err
 	}
 
-	wrapper := &authWrapper{}
-
-	rt, err := transport.HTTPWrappersForConfig(tc, wrapper)
+	// Tokens may also come from a file or a plugin, so let the client build a
+	// request and look at it.
+	rt, err := transport.HTTPWrappersForConfig(tc, authWrapper{})
 
 	if err != nil {
 		return nil, err
 	}
 
-	req, err := http.NewRequest("GET", u.String(), nil)
+	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
 
 	if err != nil {
 		return nil, err
@@ -95,8 +86,8 @@ func (c *client) Credentials() (*Credentials, error) {
 
 	header := resp.Request.Header.Get("Authorization")
 
-	if strings.HasPrefix(header, "Bearer ") {
-		result.Token = strings.TrimPrefix(header, "Bearer ")
+	if after, ok := strings.CutPrefix(header, "Bearer "); ok {
+		result.Token = after
 	}
 
 	return result, nil
@@ -104,8 +95,11 @@ func (c *client) Credentials() (*Credentials, error) {
 
 type authWrapper struct{}
 
-func (rt *authWrapper) RoundTrip(req *http.Request) (*http.Response, error) {
+func (authWrapper) RoundTrip(req *http.Request) (*http.Response, error) {
 	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       http.NoBody,
+
 		Request: req,
 	}, nil
 }

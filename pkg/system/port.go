@@ -1,33 +1,96 @@
 package system
 
 import (
-	"fmt"
 	"net"
+	"strconv"
+	"time"
 )
 
-func FreePort(preference int) (int, error) {
-	if port, err := freePort(preference); err == nil {
-		return port, nil
+// Listen listens on the preferred port of 127.0.0.1, or on any free one if that
+// is in use or 0.
+//
+// It is the better choice over FreePort wherever the server takes a listener,
+// since nobody else can get hold of the port in between.
+func Listen(preference int) (net.Listener, error) {
+	if preference > 0 && PortFree(preference) {
+		if l, err := net.Listen("tcp", localAddr("127.0.0.1", preference)); err == nil {
+			return l, nil
+		}
 	}
 
-	return freePort(0)
+	return net.Listen("tcp", "127.0.0.1:0")
 }
 
-func freePort(port int) (int, error) {
-	addr, err := net.ResolveTCPAddr("tcp", fmt.Sprintf("localhost:%d", port))
-
-	if err != nil {
-		return 0, err
+// FreePort returns the preferred port if nobody uses it on this machine, or any
+// free one if that is in use or 0.
+func FreePort(preference int) (int, error) {
+	if preference > 0 && PortFree(preference) {
+		return preference, nil
 	}
 
-	ln, err := net.ListenTCP("tcp", addr)
+	var result error
 
-	if err != nil {
-		return 0, err
+	// A random port that is free for IPv4 may still be taken for IPv6, in which
+	// case "localhost" would lead to somebody else.
+	for range 10 {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+
+		if err != nil {
+			return 0, err
+		}
+
+		port := l.Addr().(*net.TCPAddr).Port
+		result = listenable("::1", port)
+
+		l.Close()
+
+		if result == nil {
+			return port, nil
+		}
 	}
 
-	defer ln.Close()
+	return 0, result
+}
 
-	result := ln.Addr().(*net.TCPAddr).Port
-	return result, nil
+// PortFree reports whether a port is available on localhost, which may resolve
+// to an IPv4 or IPv6 address.
+func PortFree(port int) bool {
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		if listenable(host, port) != nil {
+			return false
+		}
+	}
+
+	// On macOS and Windows, it is possible to listen on a specific address next
+	// to a server that listens on all of them, and take away its connections.
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		conn, err := net.DialTimeout("tcp", localAddr(host, port), 100*time.Millisecond)
+
+		if err == nil {
+			conn.Close()
+			return false
+		}
+	}
+
+	return true
+}
+
+// listenable returns an error if the port is in use. It is not if the machine
+// does not have such an address.
+func listenable(host string, port int) error {
+	l, err := net.Listen("tcp", localAddr(host, port))
+
+	if err != nil {
+		if host == "::1" && addressMissing(err) {
+			return nil
+		}
+
+		return err
+	}
+
+	return l.Close()
+}
+
+func localAddr(host string, port int) string {
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }

@@ -61,8 +61,9 @@ func New(client kubernetes.Client, options GatewayOptions) (*Gateway, error) {
 		ingresses:  forward.NewStore[networkingv1.Ingress](),
 	}
 
-	// Pods are not watched here (they are listed on demand per refresh), so
-	// pod replacement is still picked up by the refresh interval.
+	// Pods are not watched here (they are listed on demand per refresh). A pod
+	// that was replaced is noticed by the first connection that fails to reach
+	// it, or else by the refresh interval.
 	g.services.OnChange(registry.Trigger)
 	g.gateways.OnChange(registry.Trigger)
 	g.httproutes.OnChange(registry.Trigger)
@@ -240,7 +241,14 @@ func (c *Gateway) listTunnels(ctx context.Context) ([]*forward.Tunnel, error) {
 		})
 
 		if err != nil {
-			continue
+			// Without access to that namespace there is no tunnel to be had, but
+			// anything else is temporary. Dropping the host for it would take down
+			// a working tunnel, while an error keeps the current ones.
+			if kubernetes.IsForbidden(err) {
+				continue
+			}
+
+			return nil, err
 		}
 
 		pod, ok := kubernetes.SelectPod(pods.Items)
@@ -250,7 +258,7 @@ func (c *Gateway) listTunnels(ctx context.Context) ([]*forward.Tunnel, error) {
 		}
 
 		address := forward.MapAddress(addressGroup, service.Spec.ClusterIP)
-		ports := kubernetes.ServicePortMap(*service, pod.Spec.Containers...)
+		ports := kubernetes.ServicePortMap(*service, kubernetes.PodContainers(pod)...)
 
 		tunnels[addr] = forward.NewTunnel(c.client, pod.Namespace, pod.Name, address, ports, []string{host})
 	}
@@ -373,10 +381,8 @@ func findService(services []corev1.Service, addr string) (*corev1.Service, bool)
 	for i := range services {
 		s := &services[i]
 
-		for _, ip := range s.Spec.ClusterIPs {
-			if ip == addr {
-				return s, true
-			}
+		if slices.Contains(s.Spec.ClusterIPs, addr) {
+			return s, true
 		}
 
 		for _, ing := range s.Status.LoadBalancer.Ingress {

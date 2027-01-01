@@ -1,8 +1,6 @@
 package app
 
 import (
-	"context"
-
 	"github.com/adrianliechti/go-cli"
 	"github.com/adrianliechti/loop/pkg/kubernetes"
 )
@@ -12,26 +10,15 @@ var KubeconfigFlag = &cli.StringFlag{
 	Usage: "path to the kubeconfig file",
 }
 
-func Client(ctx context.Context, cmd *cli.Command) (kubernetes.Client, error) {
-	return ClientWithContext(ctx, cmd, "")
+var ContextFlag = &cli.StringFlag{
+	Name:  "context",
+	Usage: "name of the kubeconfig context to use",
 }
 
-func ClientWithContext(ctx context.Context, cmd *cli.Command, context string) (kubernetes.Client, error) {
+// Client connects to the cluster selected by the global flags.
+func Client(cmd *cli.Command) (kubernetes.Client, error) {
 	kubeconfig, _ := KubeconfigFlag.Lookup(cmd)
+	context, _ := ContextFlag.Lookup(cmd)
 
 	return kubernetes.NewFromFile(kubeconfig, context)
-}
-
-func MustClient(ctx context.Context, cmd *cli.Command) kubernetes.Client {
-	return MustClientWithContext(ctx, cmd, "")
-}
-
-func MustClientWithContext(ctx context.Context, cmd *cli.Command, context string) kubernetes.Client {
-	client, err := ClientWithContext(ctx, cmd, context)
-
-	if err != nil {
-		cli.Fatal(err)
-	}
-
-	return client
 }

@@ -267,8 +267,7 @@ func eventually(t *testing.T, what string, cond func() bool) {
 // A single connection failing inside the pod must not take down the tunnel:
 // other connections keep running and new ones are accepted.
 func TestTunnelSurvivesConnectionError(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	pod := &fakePod{}
 	tunnel, addr := startTestTunnel(t, ctx, pod)
@@ -314,8 +313,7 @@ func TestTunnelSurvivesConnectionError(t *testing.T) {
 // An upstream that died (network change, sleep) is replaced by the next
 // local connection instead of the tunnel staying down.
 func TestTunnelRedialsDeadUpstream(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	pod := &fakePod{}
 	tunnel, addr := startTestTunnel(t, ctx, pod)
@@ -340,8 +338,7 @@ func TestTunnelRedialsDeadUpstream(t *testing.T) {
 // An upstream that is still open but no longer creates streams (the
 // "Timeout occurred" case) is retired and the connection retried on a new one.
 func TestTunnelRetriesStalledUpstream(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	pod := &fakePod{failCreate: 1}
 	tunnel, addr := startTestTunnel(t, ctx, pod)
@@ -362,8 +359,7 @@ func TestTunnelRetriesStalledUpstream(t *testing.T) {
 // Handing off frees the port for a successor while the running connection
 // finishes on the old upstream.
 func TestTunnelHandOffDrains(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	pod := &fakePod{}
 	tunnel, addr := startTestTunnel(t, ctx, pod)

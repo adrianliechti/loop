@@ -19,13 +19,14 @@ var Command = &cli.Command{
 
 		&cli.StringFlag{
 			Name:    "file",
-			Usage:   "Name of the Dockerfile (default: \"PATH/Dockerfile\")",
+			Usage:   "name of the Dockerfile (default: \"PATH/Dockerfile\")",
 			Aliases: []string{"f"},
 		},
 
 		&cli.StringFlag{
-			Name:  "image",
-			Usage: "image name (format: registry/repository:tag)",
+			Name:     "image",
+			Usage:    "image name (format: registry/repository:tag)",
+			Required: true,
 		},
 
 		&cli.BoolFlag{
@@ -34,23 +35,22 @@ var Command = &cli.Command{
 		},
 
 		&cli.StringFlag{
-			Name:  "username",
-			Usage: "registry username",
+			Name:   "username",
+			Usage:  "registry username",
+			EnvVar: "LOOP_REGISTRY_USERNAME",
 		},
 
 		&cli.StringFlag{
-			Name:  "password",
-			Usage: "registry password",
+			Name:   "password",
+			Usage:  "registry password",
+			EnvVar: "LOOP_REGISTRY_PASSWORD",
 		},
 	},
 
+	ValidateArgs: cli.MaximumArgs(1),
+
 	Action: func(ctx context.Context, cmd *cli.Command) error {
-		client := app.MustClient(ctx, cmd)
-		namespace := app.Namespace(ctx, cmd)
-
-		file := cmd.String("file")
-
-		path, err := build.ParsePath(cmd.Args().Get(0))
+		path, err := build.ParsePath(cmd.Args().First())
 
 		if err != nil {
 			return err
@@ -67,10 +67,14 @@ var Command = &cli.Command{
 		image.Username = cmd.String("username")
 		image.Password = cmd.String("password")
 
-		options := &build.RunOptions{
-			Namespace: namespace,
+		client, err := app.Client(cmd)
+
+		if err != nil {
+			return err
 		}
 
-		return build.Run(ctx, client, image, path, file, options)
+		return build.Run(ctx, client, image, path, cmd.String("file"), &build.RunOptions{
+			Namespace: app.Namespace(cmd),
+		})
 	},
 }

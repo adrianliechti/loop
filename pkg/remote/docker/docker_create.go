@@ -4,13 +4,14 @@ import (
 	"context"
 
 	"github.com/adrianliechti/go-cli"
+	"github.com/adrianliechti/loop/internal/pod"
 	"github.com/adrianliechti/loop/pkg/kubernetes"
-	"github.com/google/uuid"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/rand"
 )
 
 type CreateOptions struct {
@@ -34,7 +35,7 @@ func Create(ctx context.Context, client kubernetes.Client, options *CreateOption
 	}
 
 	if options.Name == "" {
-		options.Name = uuid.NewString()[0:7]
+		options.Name = rand.String(7)
 	}
 
 	if options.Namespace == "" {
@@ -46,7 +47,7 @@ func Create(ctx context.Context, client kubernetes.Client, options *CreateOption
 	}
 
 	if options.TunnelImage == "" {
-		options.TunnelImage = "ghcr.io/adrianliechti/loop-tunnel"
+		options.TunnelImage = pod.TunnelImage
 	}
 
 	if options.CPU.IsZero() {
@@ -115,7 +116,7 @@ func templateStatefulSet(options *CreateOptions) *appsv1.StatefulSet {
 							ImagePullPolicy: corev1.PullAlways,
 
 							SecurityContext: &corev1.SecurityContext{
-								Privileged: kubernetes.Ptr(true),
+								Privileged: new(true),
 							},
 
 							Resources: corev1.ResourceRequirements{
@@ -141,16 +142,15 @@ func templateStatefulSet(options *CreateOptions) *appsv1.StatefulSet {
 								},
 							},
 
+							// Naming the daemon keeps the entrypoint from adding its
+							// default of tcp://0.0.0.0:2375, which would give every pod
+							// of the cluster root access to the node. Clients arrive
+							// through the tunnel container on loopback.
 							Args: []string{
+								"dockerd",
+								"--host=unix:///var/run/docker.sock",
+								"--host=tcp://127.0.0.1:2375",
 								"--tls=false",
-							},
-
-							Ports: []corev1.ContainerPort{
-								{
-									Name:          "docker",
-									Protocol:      corev1.ProtocolTCP,
-									ContainerPort: int32(2375),
-								},
 							},
 
 							VolumeMounts: []corev1.VolumeMount{
@@ -166,7 +166,7 @@ func templateStatefulSet(options *CreateOptions) *appsv1.StatefulSet {
 								{
 									Name:             "loop-data",
 									MountPath:        "/data",
-									MountPropagation: kubernetes.Ptr(corev1.MountPropagationHostToContainer),
+									MountPropagation: new(corev1.MountPropagationHostToContainer),
 								},
 							},
 						},
@@ -177,7 +177,7 @@ func templateStatefulSet(options *CreateOptions) *appsv1.StatefulSet {
 							ImagePullPolicy: corev1.PullAlways,
 
 							SecurityContext: &corev1.SecurityContext{
-								Privileged: kubernetes.Ptr(true),
+								Privileged: new(true),
 							},
 
 							Resources: corev1.ResourceRequirements{
@@ -196,7 +196,7 @@ func templateStatefulSet(options *CreateOptions) *appsv1.StatefulSet {
 								{
 									Name:             "loop-data",
 									MountPath:        "/data",
-									MountPropagation: kubernetes.Ptr(corev1.MountPropagationBidirectional),
+									MountPropagation: new(corev1.MountPropagationBidirectional),
 								},
 							},
 						},
@@ -219,7 +219,7 @@ func templateStatefulSet(options *CreateOptions) *appsv1.StatefulSet {
 						},
 					},
 
-					TerminationGracePeriodSeconds: kubernetes.Ptr(int64(10)),
+					TerminationGracePeriodSeconds: new(int64(10)),
 				},
 			},
 
@@ -255,9 +255,7 @@ func createStatefulSet(ctx context.Context, client kubernetes.Client, statefulse
 		return err
 	}
 
-	pod := statefulset.Name + "-0"
-
-	if _, err := client.WaitForPod(ctx, statefulset.Namespace, pod); err != nil {
+	if _, err := client.WaitForPod(ctx, statefulset.Namespace, statefulset.Name+"-0"); err != nil {
 		return err
 	}
 

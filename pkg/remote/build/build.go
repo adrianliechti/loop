@@ -5,25 +5,25 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/adrianliechti/go-cli"
+	"github.com/adrianliechti/loop/internal/pod"
 	"github.com/adrianliechti/loop/pkg/docker"
 	"github.com/adrianliechti/loop/pkg/kubernetes"
 
-	"github.com/Masterminds/semver/v3"
-	"github.com/google/uuid"
-
-	"github.com/google/go-containerregistry/pkg/name"
-
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/apimachinery/pkg/util/version"
 )
 
 const (
@@ -84,17 +84,17 @@ func ParsePath(path string) (string, error) {
 }
 
 func ParseImage(image string) (Image, error) {
-	tag, err := name.NewTag(image)
+	ref, err := docker.ParseReference(image)
 
 	if err != nil {
 		return Image{}, err
 	}
 
 	return Image{
-		Name: tag.RepositoryStr(),
-		Tag:  tag.TagStr(),
+		Name: ref.Repository,
+		Tag:  ref.Tag,
 
-		Registry: tag.RegistryStr(),
+		Registry: ref.Registry,
 	}, nil
 }
 
@@ -104,7 +104,7 @@ func Run(ctx context.Context, client kubernetes.Client, image Image, dir, file s
 	}
 
 	if options.Name == "" {
-		options.Name = "loop-build-" + uuid.NewString()[0:7]
+		options.Name = "loop-build-" + rand.String(7)
 	}
 
 	if options.Namespace == "" {
@@ -123,21 +123,20 @@ func Run(ctx context.Context, client kubernetes.Client, image Image, dir, file s
 		options.Stderr = os.Stderr
 	}
 
-	if options.AuthConfigs == nil {
-		options.AuthConfigs = map[string]docker.AuthConfig{}
-	}
+	authConfigs := maps.Clone(options.AuthConfigs)
 
-	uid := 1000
-	gid := 1000
+	if authConfigs == nil {
+		authConfigs = map[string]docker.AuthConfig{}
+	}
 
 	if image.Username != "" && image.Password != "" {
 		registry := image.Registry
 
-		if registry == "index.docker.io" || registry == "" {
+		if registry == docker.DefaultRegistry || registry == "" {
 			registry = "https://index.docker.io/v1/"
 		}
 
-		options.AuthConfigs[registry] = docker.AuthConfig{
+		authConfigs[registry] = docker.AuthConfig{
 			Username: image.Username,
 			Password: image.Password,
 
@@ -167,39 +166,61 @@ func Run(ctx context.Context, client kubernetes.Client, image Image, dir, file s
 		return fmt.Errorf("dockerfile %q must be inside the build context", file)
 	}
 
-	pod := templatePod(ctx, client, options)
+	archive, err := contextOptions(dir, file)
+
+	if err != nil {
+		return err
+	}
+
+	// Checked here to fail right away instead of after starting a builder. A
+	// hook may still add the Dockerfile later on.
+	if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(file))); err != nil && options.OnContext == nil {
+		return fmt.Errorf("could not read dockerfile: %w", err)
+	}
+
+	p := templatePod(ctx, client, options)
 
 	if options.OnPod != nil {
-		if err := options.OnPod(ctx, client, pod); err != nil {
+		if err := options.OnPod(ctx, client, p); err != nil {
 			return err
 		}
 	}
 
-	cli.Infof("★ Creating container (%s/%s)...", pod.Namespace, pod.Name)
+	if options.OnDelete != nil {
+		defer func() {
+			ctx, cancel := pod.CleanupContext(ctx)
+			defer cancel()
+
+			if err := options.OnDelete(ctx, client, p); err != nil {
+				cli.Warnf("★ Cleanup failed: %v", err)
+			}
+		}()
+	}
+
+	cli.Infof("★ Creating container (%s/%s)...", p.Namespace, p.Name)
+
+	if err := pod.Create(ctx, client, p); err != nil {
+		return err
+	}
 
 	defer func() {
-		cli.Infof("★ Removing container (%s/%s)...", pod.Namespace, pod.Name)
+		cli.Infof("★ Removing container (%s/%s)...", p.Namespace, p.Name)
 
-		// ctx is cancelled by the time this runs (normal Ctrl+C path), so
-		// cleanup — including OnDelete — gets its own bounded context rather
-		// than a dead one that fails every API call.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		ctx, cancel := pod.CleanupContext(ctx)
 		defer cancel()
 
-		stopPod(ctx, client, pod.Namespace, pod.Name)
-
-		if options.OnDelete != nil {
-			options.OnDelete(ctx, client, pod)
+		if err := pod.Delete(ctx, client, p.Namespace, p.Name); err != nil {
+			cli.Warnf("★ Could not remove container (%s/%s): %v", p.Namespace, p.Name, err)
 		}
 	}()
 
-	if err := startPod(ctx, client, pod); err != nil {
+	if _, err := client.WaitForPod(ctx, p.Namespace, p.Name); err != nil {
 		return err
 	}
 
 	cli.Infof("★ Copying build context...")
 
-	builderPath := "/data/build-" + uuid.NewString()[0:7]
+	builderPath := "/data/build-" + rand.String(7)
 
 	// buildctl takes the Dockerfile as a directory plus a filename opt, so a
 	// `-f sub/dir/Dockerfile.dev` has to be split. Without the filename opt the
@@ -207,55 +228,35 @@ func Run(ctx context.Context, client kubernetes.Client, image Image, dir, file s
 	builderDockerfile := path.Join(builderPath, path.Dir(file))
 	builderDockerfileName := path.Base(file)
 
-	r, w := io.Pipe()
-
-	// Closing the reader on exit unblocks WriteTarball if the consumer goes
-	// away early (e.g. the PodExec below fails); it then exits with
-	// ErrClosedPipe instead of leaking the goroutine.
-	defer r.Close()
-
-	go func() {
-		err := docker.WriteTarball(w, dir, &docker.TarballOptions{
-			UID: &uid,
-			GID: &gid,
-		})
-		// Propagate write-side failures to the tar consumer so a partial
-		// archive becomes a hard error instead of a silently short stream.
-		w.CloseWithError(err)
-	}()
-
-	if err := client.PodExec(ctx, pod.Namespace, pod.Name, container, []string{"mkdir", "-p", builderPath}, false, nil, options.Stdout, options.Stderr); err != nil {
-		return err
-	}
-
-	if err := client.PodExec(ctx, pod.Namespace, pod.Name, container, []string{"tar", "xmf", "-", "-C", builderPath}, false, r, options.Stdout, options.Stderr); err != nil {
+	if err := copyContext(ctx, client, p, builderPath, dir, archive, options); err != nil {
 		return err
 	}
 
 	if options.OnContext != nil {
-		if err := options.OnContext(ctx, client, pod, builderPath); err != nil {
+		if err := options.OnContext(ctx, client, p, builderPath); err != nil {
 			return err
 		}
 	}
 
-	if len(options.AuthConfigs) > 0 {
-		config := docker.ConfigFile{
-			AuthConfigs: options.AuthConfigs,
-		}
+	if len(authConfigs) > 0 {
+		data, err := json.Marshal(docker.ConfigFile{
+			AuthConfigs: authConfigs,
+		})
 
-		data, _ := json.Marshal(config)
-
-		if err := client.PodExec(ctx, pod.Namespace, pod.Name, container, []string{"mkdir", "-p", "/home/user/.docker"}, false, nil, options.Stdout, options.Stderr); err != nil {
+		if err != nil {
 			return err
 		}
 
-		if err := client.PodExec(ctx, pod.Namespace, pod.Name, container, []string{"cp", "/dev/stdin", "/home/user/.docker/config.json"}, false, bytes.NewReader(data), options.Stdout, options.Stderr); err != nil {
+		// See CreateFileInPod for why this needs the exit.
+		command := []string{"sh", "-c", "umask 077 && mkdir -p /home/user/.docker && cat > /home/user/.docker/config.json; exit $?"}
+
+		if err := client.PodExec(ctx, p.Namespace, p.Name, container, command, false, bytes.NewReader(data), options.Stdout, options.Stderr); err != nil {
 			return err
 		}
 	}
 
 	if options.OnReady != nil {
-		if err := options.OnReady(ctx, client, pod); err != nil {
+		if err := options.OnReady(ctx, client, p); err != nil {
 			return err
 		}
 	}
@@ -283,25 +284,97 @@ func Run(ctx context.Context, client kubernetes.Client, image Image, dir, file s
 		"--output", strings.Join(output, ","),
 	}
 
-	return client.PodExec(ctx, pod.Namespace, pod.Name, container, build, false, nil, options.Stdout, options.Stderr)
+	return client.PodExec(ctx, p.Namespace, p.Name, container, build, false, nil, options.Stdout, options.Stderr)
+}
+
+// contextOptions reads the ignore file of the build. BuildKit applies it again,
+// so all this saves is uploading what it would drop anyway, which for a .git or
+// node_modules directory is often nearly everything.
+func contextOptions(dir, file string) (*docker.TarballOptions, error) {
+	info, err := os.Stat(dir)
+
+	if err != nil {
+		return nil, fmt.Errorf("could not read build context: %w", err)
+	}
+
+	if !info.IsDir() {
+		return nil, fmt.Errorf("build context %q is not a directory", dir)
+	}
+
+	options := &docker.TarballOptions{
+		// The user that the rootless image runs as.
+		UID: new(1000),
+		GID: new(1000),
+	}
+
+	// A Dockerfile can have an ignore file of its own, in place of the general one.
+	for _, name := range []string{file + ".dockerignore", ".dockerignore"} {
+		f, err := os.Open(filepath.Join(dir, filepath.FromSlash(name)))
+
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+
+		if err != nil {
+			return nil, err
+		}
+
+		defer f.Close()
+
+		ignore, err := docker.ParseIgnore(f)
+
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+
+		options.Ignore = ignore
+		options.Keep = []string{file, name}
+
+		break
+	}
+
+	return options, nil
+}
+
+func copyContext(ctx context.Context, client kubernetes.Client, pod *corev1.Pod, target, dir string, archive *docker.TarballOptions, options *RunOptions) error {
+	r, w := io.Pipe()
+
+	// Closing the reader on exit unblocks WriteTarball if the consumer goes
+	// away early (e.g. the PodExec below fails); it then exits with
+	// ErrClosedPipe instead of leaking the goroutine.
+	defer r.Close()
+
+	archiveErr := make(chan error, 1)
+
+	go func() {
+		err := docker.WriteTarball(w, dir, archive)
+
+		if !errors.Is(err, io.ErrClosedPipe) {
+			archiveErr <- err
+		}
+
+		// Propagate write-side failures to the tar consumer so a partial
+		// archive becomes a hard error instead of a silently short stream.
+		w.CloseWithError(err)
+	}()
+
+	command := []string{"sh", "-c", `mkdir -p "$1" && tar xmf - -C "$1"`, "sh", target}
+	err := client.PodExec(ctx, pod.Namespace, pod.Name, container, command, false, r, options.Stdout, options.Stderr)
+
+	// A file that could not be read is the cause, and tar complaining about the
+	// short archive only the symptom.
+	select {
+	case cause := <-archiveErr:
+		if cause != nil {
+			return fmt.Errorf("could not copy build context: %w", cause)
+		}
+	default:
+	}
+
+	return err
 }
 
 func templatePod(ctx context.Context, client kubernetes.Client, options *RunOptions) *corev1.Pod {
-	probe := &corev1.Probe{
-		ProbeHandler: corev1.ProbeHandler{
-			Exec: &corev1.ExecAction{
-				Command: []string{
-					"buildctl",
-					"debug",
-					"workers",
-				},
-			},
-		},
-
-		InitialDelaySeconds: 5,
-		PeriodSeconds:       10,
-	}
-
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      options.Name,
@@ -329,12 +402,28 @@ func templatePod(ctx context.Context, client kubernetes.Client, options *RunOpti
 							Type: corev1.SeccompProfileTypeUnconfined,
 						},
 
-						RunAsUser:  kubernetes.Ptr(int64(1000)),
-						RunAsGroup: kubernetes.Ptr(int64(1000)),
+						RunAsUser:  new(int64(1000)),
+						RunAsGroup: new(int64(1000)),
 					},
 
-					ReadinessProbe: probe,
-					LivenessProbe:  probe,
+					// The pod is ready once this succeeds. There is no liveness probe
+					// on purpose: a build that uses all of the CPU would make it time
+					// out, and the restart lose the build.
+					StartupProbe: &corev1.Probe{
+						ProbeHandler: corev1.ProbeHandler{
+							Exec: &corev1.ExecAction{
+								Command: []string{
+									"buildctl",
+									"debug",
+									"workers",
+								},
+							},
+						},
+
+						PeriodSeconds:    1,
+						TimeoutSeconds:   5,
+						FailureThreshold: 120,
+					},
 
 					VolumeMounts: []corev1.VolumeMount{
 						{
@@ -364,45 +453,21 @@ func templatePod(ctx context.Context, client kubernetes.Client, options *RunOpti
 				},
 			},
 
-			TerminationGracePeriodSeconds: kubernetes.Ptr(int64(10)),
+			RestartPolicy: corev1.RestartPolicyNever,
+
+			TerminationGracePeriodSeconds: new(int64(10)),
 		},
 	}
 
-	if version, err := client.Version(ctx); err == nil {
-		c, _ := semver.NewConstraint("< 1.30")
-		if c.Check(version) {
-			if pod.Annotations == nil {
-				pod.Annotations = map[string]string{}
-			}
+	// Before Kubernetes 1.30, the profile is an annotation. Only major and minor
+	// are compared: a suffix such as -gke.100 marks no pre-release.
+	if v, err := client.Version(ctx); err == nil && version.MajorMinor(v.Major(), v.Minor()).LessThan(version.MajorMinor(1, 30)) {
+		pod.Spec.Containers[0].SecurityContext.AppArmorProfile = nil
 
-			pod.Spec.Containers[0].SecurityContext.AppArmorProfile = nil
-			pod.Annotations["container.apparmor.security.beta.kubernetes.io/buildkitd"] = "unconfined"
+		pod.Annotations = map[string]string{
+			"container.apparmor.security.beta.kubernetes.io/buildkitd": "unconfined",
 		}
 	}
 
 	return pod
-}
-
-func startPod(ctx context.Context, client kubernetes.Client, pod *corev1.Pod) error {
-	pod, err := client.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
-
-	if err != nil {
-		return err
-	}
-
-	if _, err := client.WaitForPod(ctx, pod.Namespace, pod.Name); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func stopPod(ctx context.Context, client kubernetes.Client, namespace, name string) error {
-	if err := client.CoreV1().Pods(namespace).Delete(ctx, name, metav1.DeleteOptions{
-		GracePeriodSeconds: kubernetes.Ptr(int64(0)),
-	}); err != nil && !kubernetes.IsNotFound(err) {
-		return err
-	}
-
-	return nil
 }

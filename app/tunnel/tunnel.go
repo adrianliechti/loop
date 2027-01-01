@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 
 	"github.com/adrianliechti/go-cli"
 	"github.com/adrianliechti/loop/app"
@@ -14,8 +15,6 @@ var Command = &cli.Command{
 
 	ArgsUsage: "[localport:]host:port [[localport:]host:port ...]",
 
-	HideHelpCommand: true,
-
 	Flags: []cli.Flag{
 		app.NamespaceFlag,
 
@@ -27,19 +26,32 @@ var Command = &cli.Command{
 		app.ContainerFlag,
 	},
 
-	Action: func(ctx context.Context, cmd *cli.Command) error {
-		client := app.MustClient(ctx, cmd)
+	ValidateArgs: cli.MinimumArgs(1),
 
-		forwards, err := tunnel.ParseTargets(cmd.Args().Slice())
+	Action: func(ctx context.Context, cmd *cli.Command) error {
+		pod := cmd.String("pod")
+		container := app.Container(cmd)
+
+		if container != "" && pod == "" {
+			return errors.New("--container requires --pod")
+		}
+
+		forwards, err := tunnel.ParseTargets(cmd.Args())
+
+		if err != nil {
+			return err
+		}
+
+		client, err := app.Client(cmd)
 
 		if err != nil {
 			return err
 		}
 
 		return tunnel.Run(ctx, client, &tunnel.RunOptions{
-			Namespace: app.Namespace(ctx, cmd),
-			Pod:       cmd.String("pod"),
-			Container: app.Container(ctx, cmd),
+			Namespace: app.Namespace(cmd),
+			Pod:       pod,
+			Container: container,
 
 			Forwards: forwards,
 		})

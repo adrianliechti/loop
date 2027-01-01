@@ -7,13 +7,19 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-func (c *client) PodLogs(ctx context.Context, namespace, name, container string, out io.Writer, follow bool) error {
-	req := c.CoreV1().Pods(namespace).GetLogs(name, &corev1.PodLogOptions{
-		Follow:    follow,
-		Container: container,
-	})
+func (c *client) PodLogs(ctx context.Context, namespace, name, container string, follow bool, stdout io.Writer) error {
+	namespace = c.namespaceOr(namespace)
 
-	reader, err := req.Stream(ctx)
+	container, err := c.containerOr(ctx, namespace, name, container)
+
+	if err != nil {
+		return err
+	}
+
+	reader, err := c.CoreV1().Pods(namespace).GetLogs(name, &corev1.PodLogOptions{
+		Container: container,
+		Follow:    follow,
+	}).Stream(ctx)
 
 	if err != nil {
 		return err
@@ -21,9 +27,7 @@ func (c *client) PodLogs(ctx context.Context, namespace, name, container string,
 
 	defer reader.Close()
 
-	if _, err := io.Copy(out, reader); err != nil {
-		return err
-	}
+	_, err = io.Copy(stdout, reader)
 
-	return nil
+	return err
 }

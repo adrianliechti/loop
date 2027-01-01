@@ -2,14 +2,15 @@ package run
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/adrianliechti/go-cli"
+	"github.com/adrianliechti/go-cli/tty"
 	"github.com/adrianliechti/loop/app"
 	"github.com/adrianliechti/loop/pkg/remote/run"
 )
@@ -18,7 +19,10 @@ var Command = &cli.Command{
 	Name:  "run",
 	Usage: "run cluster container",
 
-	ArgsUsage: "IMAGE",
+	ArgsUsage: "IMAGE [-- ARG...]",
+
+	Description: "Runs a container on the cluster and removes it when it ends. The exit code is\n" +
+		"the one of the container.",
 
 	Flags: []cli.Flag{
 		app.NamespaceFlag,
@@ -26,27 +30,19 @@ var Command = &cli.Command{
 		&cli.StringSliceFlag{
 			Name:    "port",
 			Aliases: []string{"p"},
-			Usage:   "forward port locally",
+			Usage:   "forward a local port (format: source:target)",
 		},
 
 		&cli.StringSliceFlag{
 			Name:    "volume",
 			Aliases: []string{"v"},
-			Usage:   "sync volume remotely",
+			Usage:   "mount a local directory (format: source:target)",
 		},
 	},
 
+	ValidateArgs: cli.MinimumArgs(1),
+
 	Action: func(ctx context.Context, cmd *cli.Command) error {
-		client := app.MustClient(ctx, cmd)
-
-		image := cmd.Args().Get(0)
-
-		if image == "" {
-			return errors.New("image argument is required")
-		}
-
-		namespace := app.Namespace(ctx, cmd)
-
 		ports, err := parsePorts(cmd.StringSlice("port"))
 
 		if err != nil {
@@ -59,10 +55,18 @@ var Command = &cli.Command{
 			return err
 		}
 
-		container := &run.Container{
-			Image: image,
+		client, err := app.Client(cmd)
 
-			TTY: true,
+		if err != nil {
+			return err
+		}
+
+		container := &run.Container{
+			Image: cmd.Args().First(),
+			Args:  cmd.Args().Tail(),
+
+			// A terminal would echo piped input and mangle piped output.
+			TTY: tty.IsTerminal(os.Stdin) && tty.IsTerminal(os.Stdout),
 
 			Stdin:  os.Stdin,
 			Stdout: os.Stdout,
@@ -73,7 +77,7 @@ var Command = &cli.Command{
 		}
 
 		options := &run.RunOptions{
-			Namespace: namespace,
+			Namespace: app.Namespace(cmd),
 
 			SyncMode: run.SyncModeMount,
 		}
@@ -92,21 +96,21 @@ func parsePorts(ports []string) ([]run.Port, error) {
 			return nil, fmt.Errorf("port %q must be in the form 'source:target'", v)
 		}
 
-		source, err := strconv.Atoi(parts[0])
+		source, err := strconv.ParseUint(parts[0], 10, 16)
 
-		if err != nil || source <= 0 {
+		if err != nil || source == 0 {
 			return nil, fmt.Errorf("invalid source port %q", parts[0])
 		}
 
-		target, err := strconv.Atoi(parts[1])
+		target, err := strconv.ParseUint(parts[1], 10, 16)
 
-		if err != nil || target <= 0 {
+		if err != nil || target == 0 {
 			return nil, fmt.Errorf("invalid target port %q", parts[1])
 		}
 
 		result = append(result, run.Port{
-			Source: source,
-			Target: target,
+			Source: int(source),
+			Target: int(target),
 		})
 	}
 
@@ -117,17 +121,17 @@ func parseVolumes(volumes []string) ([]run.Volume, error) {
 	var result []run.Volume
 
 	for _, v := range volumes {
-		parts := strings.Split(v, ":")
+		// The source may have a colon of its own, as in C:\data.
+		i := strings.LastIndex(v, ":")
 
-		if len(parts) < 2 {
+		if i <= 0 {
 			return nil, fmt.Errorf("volume %q must be in the form 'source:target'", v)
 		}
 
-		source := strings.Join(parts[:len(parts)-1], ":")
-		target := parts[len(parts)-1]
+		source, target := v[:i], v[i+1:]
 
-		if source == "" || target == "" {
-			return nil, fmt.Errorf("invalid volume mount %q", v)
+		if !path.IsAbs(target) || path.Clean(target) == "/" {
+			return nil, fmt.Errorf("invalid volume target %q: must be an absolute path other than /", target)
 		}
 
 		abs, err := filepath.Abs(source)
@@ -138,7 +142,7 @@ func parseVolumes(volumes []string) ([]run.Volume, error) {
 
 		result = append(result, run.Volume{
 			Source: abs,
-			Target: target,
+			Target: path.Clean(target),
 		})
 	}
 
