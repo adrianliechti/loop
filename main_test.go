@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+
+	"k8s.io/klog/v2"
 )
 
 // None of these get as far as to talk to a cluster.
@@ -61,11 +63,20 @@ func TestClientHandler(t *testing.T) {
 	var buf bytes.Buffer
 
 	ctx, cancel := context.WithCancel(t.Context())
-	logger := slog.New(&clientHandler{slog.NewTextHandler(&buf, nil), ctx}).With("a", 1).WithGroup("g")
 
-	logger.Error("before")
+	klog.SetSlogLogger(slog.New(&clientHandler{slog.NewTextHandler(&buf, nil), ctx}))
+	defer klog.ClearLogger()
+
+	// The way the client reports a connection that was closed
+	report := func(message string) {
+		logger := klog.Background().WithName("g").WithValues("a", 1)
+		logger.Error(nil, message)
+		logger.Info(message)
+	}
+
+	report("before")
 	cancel()
-	logger.Error("after")
+	report("after")
 
 	if got := buf.String(); !strings.Contains(got, "before") || strings.Contains(got, "after") {
 		t.Errorf("got %q", got)

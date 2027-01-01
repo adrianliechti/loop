@@ -91,6 +91,15 @@ func (h *clientHandler) Enabled(ctx context.Context, level slog.Level) bool {
 	return h.ctx.Err() == nil && h.Handler.Enabled(ctx, level)
 }
 
+// Handle has to check as well, because klog writes errors without asking.
+func (h *clientHandler) Handle(ctx context.Context, record slog.Record) error {
+	if h.ctx.Err() != nil {
+		return nil
+	}
+
+	return h.Handler.Handle(ctx, record)
+}
+
 func (h *clientHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	return &clientHandler{h.Handler.WithAttrs(attrs), h.ctx}
 }
