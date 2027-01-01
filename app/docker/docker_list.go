@@ -16,22 +16,44 @@ var CommandList = &cli.Command{
 		app.NamespaceFlag,
 	},
 
-	Action: func(ctx context.Context, cmd *cli.Command) error {
-		client := app.MustClient(ctx, cmd)
+	ValidateArgs: cli.ExactArgs(0),
 
-		namespace := app.Namespace(ctx, cmd)
+	Action: func(ctx context.Context, cmd *cli.Command) error {
+		client, err := app.Client(cmd)
+
+		if err != nil {
+			return err
+		}
 
 		instances, err := docker.List(ctx, client, &docker.ListOptions{
-			Namespace: namespace,
+			Namespace: app.Namespace(cmd),
 		})
 
 		if err != nil {
 			return err
 		}
 
-		for _, i := range instances {
-			cli.Info(i.Name)
+		// Just the names for scripts
+		if !cli.IsTerminal() {
+			for _, i := range instances {
+				cli.Info(i.Name)
+			}
+
+			return nil
 		}
+
+		if len(instances) == 0 {
+			cli.Info("No Docker instances found")
+			return nil
+		}
+
+		var rows [][]string
+
+		for _, i := range instances {
+			rows = append(rows, []string{i.Name, status(i), age(i)})
+		}
+
+		cli.Table([]string{"Name", "Status", "Age"}, rows)
 
 		return nil
 	},

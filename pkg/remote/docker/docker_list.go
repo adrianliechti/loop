@@ -2,6 +2,7 @@ package docker
 
 import (
 	"context"
+	"time"
 
 	"github.com/adrianliechti/loop/pkg/kubernetes"
 
@@ -11,6 +12,9 @@ import (
 type Daemon struct {
 	Name      string
 	Namespace string
+
+	Ready   bool
+	Created time.Time
 }
 
 type ListOptions struct {
@@ -28,7 +32,8 @@ func List(ctx context.Context, client kubernetes.Client, options *ListOptions) (
 		options.Namespace = client.Namespace()
 	}
 
-	pods, err := client.CoreV1().Pods(options.Namespace).List(ctx, metav1.ListOptions{
+	// Not the pods, since a daemon whose pod cannot start must still be found.
+	statefulsets, err := client.AppsV1().StatefulSets(options.Namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: resourceLabelSelector,
 	})
 
@@ -38,19 +43,20 @@ func List(ctx context.Context, client kubernetes.Client, options *ListOptions) (
 
 	var result []Daemon
 
-	for _, p := range pods.Items {
-		name := p.Labels[resourceLabelSelector]
+	for _, s := range statefulsets.Items {
+		name := s.Labels[resourceLabelSelector]
 
 		if name == "" {
 			continue
 		}
 
-		daemon := Daemon{
+		result = append(result, Daemon{
 			Name:      name,
-			Namespace: p.Namespace,
-		}
+			Namespace: s.Namespace,
 
-		result = append(result, daemon)
+			Ready:   s.Status.ReadyReplicas > 0,
+			Created: s.CreationTimestamp.Time,
+		})
 	}
 
 	return result, nil

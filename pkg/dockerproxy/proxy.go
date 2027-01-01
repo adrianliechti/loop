@@ -2,11 +2,13 @@ package dockerproxy
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -28,6 +30,9 @@ type PortForwarder interface {
 	ForwardPort(ctx context.Context, localAddr string, localPort, remotePort int) error
 }
 
+// errImageNotFound is returned for an image that the daemon does not have.
+var errImageNotFound = errors.New("image not found")
+
 // ImageInspector reports the ports an image EXPOSEs. `docker run -P` sends no
 // ExposedPorts in the create payload for image-declared ports, so the proxy
 // has to ask the daemon to know what to publish.
@@ -35,33 +40,52 @@ type ImageInspector interface {
 	ExposedPorts(ctx context.Context, image string) ([]string, error)
 }
 
-func Serve(ctx context.Context, addr, target string, resolver Resolver, ready chan<- struct{}) error {
-	targetURL, err := url.Parse(target)
+// dockerSocket is where the remote daemon listens in its own filesystem.
+const dockerSocket = "/var/run/docker.sock"
 
-	if err != nil {
-		return err
+// Serve passes requests to l on to the daemon that dial connects to, until ctx
+// ends. Local paths and ports of new containers go through resolver.
+func Serve(ctx context.Context, l net.Listener, dial func(ctx context.Context) (net.Conn, error), resolver Resolver) error {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dial(ctx)
+		},
+
+		// Nothing to gain here
+		DisableCompression: true,
 	}
 
-	listener, err := net.Listen("tcp", addr)
+	defer transport.CloseIdleConnections()
 
-	if err != nil {
-		return err
-	}
-
-	if ready != nil {
-		close(ready)
-	}
+	// Not looked up, as dial knows where to go.
+	target := &url.URL{Scheme: "http", Host: "docker"}
 
 	images := &daemonImages{
-		base:   strings.TrimSuffix(target, "/"),
-		client: &http.Client{Timeout: 10 * time.Second},
+		base:   target.String(),
+		client: &http.Client{Transport: transport, Timeout: 10 * time.Second},
 	}
 
-	proxy := httputil.NewSingleHostReverseProxy(targetURL)
+	proxy := &httputil.ReverseProxy{
+		Transport: transport,
+
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(target)
+		},
+
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			// The client has hung up, as Ctrl+C on "docker logs -f" does.
+			if r.Context().Err() == nil {
+				slog.Warn("could not reach docker daemon", "error", err)
+			}
+
+			writeError(w, http.StatusBadGateway, err)
+		},
+	}
+
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && isContainerCreate(r.URL.Path) {
 			if err := rewriteCreateRequest(r, resolver, images); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
+				writeError(w, http.StatusBadRequest, err)
 				return
 			}
 		}
@@ -71,18 +95,22 @@ func Serve(ctx context.Context, addr, target string, resolver Resolver, ready ch
 
 	server := &http.Server{Handler: handler}
 
-	go func() {
-		<-ctx.Done()
-		server.Close()
-	}()
+	stop := context.AfterFunc(ctx, func() { server.Close() })
+	defer stop()
 
-	err = server.Serve(listener)
-
-	if err == nil || errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
-		return nil
+	if err := server.Serve(l); !errors.Is(err, http.ErrServerClosed) {
+		return err
 	}
 
-	return err
+	return nil
+}
+
+// writeError responds like the daemon does.
+func writeError(w http.ResponseWriter, code int, err error) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+
+	json.NewEncoder(w).Encode(map[string]string{"message": err.Error()})
 }
 
 func isContainerCreate(p string) bool {
@@ -285,6 +313,13 @@ func isLocalVolumeSource(source string) bool {
 }
 
 func resolveSource(ctx context.Context, resolver Resolver, source string) (string, error) {
+	// Containers that manage others (Testcontainers, Traefik, CI runners) want
+	// the socket of the daemon they run on, which is the remote one.
+	switch source {
+	case "/var/run/docker.sock", "/run/docker.sock":
+		return dockerSocket, nil
+	}
+
 	// The Docker CLI resolves relative paths before sending them and the
 	// daemon rejects them. Resolving here would use the proxy's working
 	// directory — not the client's — and silently mount the wrong directory,
@@ -343,6 +378,12 @@ func forwardPorts(ctx context.Context, payload, hostConfig map[string]any, forwa
 			if image, _ := payload["Image"].(string); image != "" {
 				imagePorts, err := images.ExposedPorts(ctx, image)
 
+				// The daemon is about to answer that there is no such image, upon
+				// which the client pulls it and tries again.
+				if errors.Is(err, errImageNotFound) {
+					return nil
+				}
+
 				if err != nil {
 					return fmt.Errorf("cannot determine exposed ports of %q for --publish-all: %w", image, err)
 				}
@@ -386,38 +427,23 @@ func forwardPorts(ctx context.Context, payload, hostConfig map[string]any, forwa
 			}
 
 			hostPort, _ := entry["HostPort"].(string)
-
-			// The daemon assigns empty host ports (and picks within ranges) at
-			// start time inside the remote pod, where the result is
-			// unreachable. Pick a concrete free local port up front instead so
-			// the same port exists on both ends, and record it in the payload
-			// so `docker port` reports reality.
-			if concrete, err := concreteHostPort(hostPort); err != nil {
-				return err
-			} else if concrete != hostPort {
-				hostPort = concrete
-				entry["HostPort"] = hostPort
-			}
-
-			localPort, ok := parsePort(hostPort)
-
-			if !ok {
-				continue
-			}
-
 			hostIP, _ := entry["HostIp"].(string)
 
 			// Unset means "all interfaces" to the daemon, but the local
 			// forward defaults to loopback: write the address actually bound
 			// so `docker ps` doesn't advertise an unreachable wildcard.
 			// Explicit wildcard/IPv6 requests pass through unchanged.
-			if hostIP == "" {
-				hostIP = "127.0.0.1"
-				entry["HostIp"] = hostIP
+			hostIP = cmp.Or(hostIP, "127.0.0.1")
+
+			port, err := forwardPort(ctx, forwarder, hostIP, hostPort)
+
+			if err != nil {
+				return err
 			}
 
-			if err := forwarder.ForwardPort(ctx, hostIP, localPort, localPort); err != nil {
-				return err
+			if port > 0 {
+				entry["HostIp"] = hostIP
+				entry["HostPort"] = strconv.Itoa(port)
 			}
 		}
 	}
@@ -425,45 +451,60 @@ func forwardPorts(ctx context.Context, payload, hostConfig map[string]any, forwa
 	return nil
 }
 
-// concreteHostPort turns "" and "lo-hi" range specs into a specific free
-// local port; concrete values are returned unchanged.
-func concreteHostPort(hostPort string) (string, error) {
+// forwardPort forwards a host port and returns it, or 0 if it is not a port.
+//
+// The daemon assigns empty host ports (and picks within ranges) at start time
+// inside the remote pod, where the result is unreachable. Pick a concrete free
+// local port up front instead so the same port exists on both ends, and so that
+// `docker port` reports reality.
+func forwardPort(ctx context.Context, forwarder PortForwarder, hostIP, hostPort string) (int, error) {
 	if hostPort == "" {
-		port, err := system.FreePort(0)
+		var result error
 
-		if err != nil {
-			return "", err
+		// Another program may be faster to take a port that was free just now.
+		for range 5 {
+			port, err := system.FreePort(0)
+
+			if err != nil {
+				return 0, err
+			}
+
+			if result = forwarder.ForwardPort(ctx, hostIP, port, port); result == nil {
+				return port, nil
+			}
 		}
 
-		return strconv.Itoa(port), nil
+		return 0, result
 	}
 
 	lo, hi, ok := strings.Cut(hostPort, "-")
 
 	if !ok {
-		return hostPort, nil
+		port, ok := parsePort(hostPort)
+
+		if !ok {
+			return 0, nil
+		}
+
+		return port, forwarder.ForwardPort(ctx, hostIP, port, port)
 	}
 
 	loPort, loOK := parsePort(lo)
 	hiPort, hiOK := parsePort(hi)
 
 	if !loOK || !hiOK || hiPort < loPort {
-		return hostPort, nil
+		return 0, nil
 	}
 
-	for p := loPort; p <= hiPort; p++ {
-		listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
-
-		if err != nil {
-			continue
+	for port := loPort; port <= hiPort; port++ {
+		// Also excludes those forwarded already for other containers, which is
+		// not an error for the forwarder.
+		if system.PortFree(port) && forwarder.ForwardPort(ctx, hostIP, port, port) == nil {
+			return port, nil
 		}
-
-		listener.Close()
-
-		return strconv.Itoa(p), nil
 	}
 
-	return "", fmt.Errorf("no free local port in range %s", hostPort)
+	return 0, fmt.Errorf("no free local port in range %s", hostPort)
 }
 
 // daemonImages resolves image EXPOSE declarations via the daemon's image
@@ -487,6 +528,10 @@ func (d *daemonImages) ExposedPorts(ctx context.Context, image string) ([]string
 	}
 
 	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, errImageNotFound
+	}
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("image inspect %q: %s", image, resp.Status)

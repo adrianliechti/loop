@@ -18,20 +18,20 @@ var CommandDelete = &cli.Command{
 		app.NamespaceFlag,
 	},
 
+	ValidateArgs: cli.MaximumArgs(1),
+
 	Action: func(ctx context.Context, cmd *cli.Command) error {
-		client := app.MustClient(ctx, cmd)
+		client, err := app.Client(cmd)
 
-		name := cmd.Args().Get(0)
-		namespace := app.Namespace(ctx, cmd)
+		if err != nil {
+			return err
+		}
 
-		if name == "" {
-			selected, err := selectInstance(ctx, client, namespace)
+		namespace := app.Namespace(cmd)
+		name, err := instanceName(ctx, client, namespace, cmd.Args().First())
 
-			if err != nil {
-				return err
-			}
-
-			name = selected
+		if err != nil {
+			return err
 		}
 
 		return docker.Delete(ctx, client, namespace, name)

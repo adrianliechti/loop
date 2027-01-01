@@ -8,9 +8,9 @@ import (
 
 	"github.com/adrianliechti/loop/app"
 	"github.com/adrianliechti/loop/pkg/remote/docker"
-	"github.com/google/uuid"
 
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/rand"
 )
 
 var CommandCreate = &cli.Command{
@@ -41,41 +41,63 @@ var CommandCreate = &cli.Command{
 		},
 	},
 
-	Action: func(ctx context.Context, cmd *cli.Command) error {
-		client := app.MustClient(ctx, cmd)
+	ValidateArgs: cli.MaximumArgs(1),
 
-		name := cmd.Args().Get(0)
-		namespace := app.Namespace(ctx, cmd)
+	Action: func(ctx context.Context, cmd *cli.Command) error {
+		cpu, err := quantity(cmd, "cpu")
+
+		if err != nil {
+			return err
+		}
+
+		memory, err := quantity(cmd, "memory")
+
+		if err != nil {
+			return err
+		}
+
+		storage, err := quantity(cmd, "storage")
+
+		if err != nil {
+			return err
+		}
+
+		client, err := app.Client(cmd)
+
+		if err != nil {
+			return err
+		}
+
+		name := cmd.Args().First()
 
 		if name == "" {
-			name = cli.MustInput("Name", uuid.NewString()[:5])
-		}
+			name = rand.String(5)
 
-		resourceCPU, err := resource.ParseQuantity(cmd.String("cpu"))
-
-		if err != nil {
-			return fmt.Errorf("invalid cpu value %q: %w", cmd.String("cpu"), err)
-		}
-
-		resourceMemory, err := resource.ParseQuantity(cmd.String("memory"))
-
-		if err != nil {
-			return fmt.Errorf("invalid memory value %q: %w", cmd.String("memory"), err)
-		}
-
-		storageSize, err := resource.ParseQuantity(cmd.String("storage"))
-
-		if err != nil {
-			return fmt.Errorf("invalid storage value %q: %w", cmd.String("storage"), err)
+			if interactive() {
+				if name, err = cli.Input("Name", name); err != nil {
+					return err
+				}
+			}
 		}
 
 		return docker.Create(ctx, client, &docker.CreateOptions{
 			Name:      name,
-			Namespace: namespace,
+			Namespace: app.Namespace(cmd),
 
-			CPU:     resourceCPU,
-			Memory:  resourceMemory,
-			Storage: storageSize,
+			CPU:     cpu,
+			Memory:  memory,
+			Storage: storage,
 		})
 	},
+}
+
+func quantity(cmd *cli.Command, flag string) (resource.Quantity, error) {
+	value := cmd.String(flag)
+	result, err := resource.ParseQuantity(value)
+
+	if err != nil {
+		return result, fmt.Errorf("invalid %s value %q: %w", flag, value, err)
+	}
+
+	return result, nil
 }

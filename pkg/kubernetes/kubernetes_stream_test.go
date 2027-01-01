@@ -36,6 +36,9 @@ func TestStreamTerminalSizeQueue(t *testing.T) {
 		t.Skip("requires a pseudo-terminal")
 	}
 	master, slave, err := pty.Open()
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip(err)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

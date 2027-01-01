@@ -16,7 +16,7 @@ func (c *client) PodAttach(ctx context.Context, namespace, name, container strin
 
 			Stdin:  stdin != nil,
 			Stdout: stdout != nil,
-			Stderr: stderr != nil,
+			Stderr: stderr != nil && !tty,
 		}
 	})
 }

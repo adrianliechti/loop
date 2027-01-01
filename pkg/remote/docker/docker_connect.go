@@ -4,20 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/adrianliechti/go-cli"
+	"github.com/adrianliechti/loop/internal/pod"
 	"github.com/adrianliechti/loop/pkg/dockerproxy"
 	"github.com/adrianliechti/loop/pkg/kubernetes"
 	"github.com/adrianliechti/loop/pkg/remotemount"
-	"github.com/adrianliechti/loop/pkg/ssh"
 	"github.com/adrianliechti/loop/pkg/system"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+const dockerCommand = "docker"
 
 type ConnectOptions struct {
 	Namespace string
@@ -30,6 +34,10 @@ func Connect(ctx context.Context, client kubernetes.Client, name string, options
 
 	if options.Namespace == "" {
 		options.Namespace = client.Namespace()
+	}
+
+	if _, err := exec.LookPath(dockerCommand); err != nil {
+		return fmt.Errorf("docker client is required: %w", err)
 	}
 
 	cli.Infof("★ Connecting to Docker instance '%s'", name)
@@ -50,205 +58,139 @@ func Connect(ctx context.Context, client kubernetes.Client, name string, options
 		return err
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 
-	proxyPort, err := system.FreePort(2375)
-
-	if err != nil {
-		return err
-	}
-
-	daemonPort, err := system.FreePort(0)
+	conn, err := pod.ConnectSSH(ctx, cancel, client, options.Namespace, podName)
 
 	if err != nil {
 		return err
 	}
 
-	sshPort, err := system.FreePort(0)
+	defer conn.Close()
 
-	if err != nil {
+	dial := func(ctx context.Context) (net.Conn, error) {
+		return conn.DialContext(ctx, "tcp", "127.0.0.1:2375")
+	}
+
+	if err := waitForDocker(ctx, dial); err != nil {
 		return err
 	}
 
-	sshForwardReady := make(chan struct{})
-	sshForwardDone := make(chan error, 1)
-
-	go func() {
-		sshForwardDone <- client.PodPortForward(ctx, options.Namespace, podName, "127.0.0.1", map[int]int{sshPort: 22}, sshForwardReady)
-		cancel()
-	}()
-
-	if err := waitForReady(ctx, sshForwardReady, sshForwardDone); err != nil {
-		return err
-	}
-
-	sshAddr := fmt.Sprintf("127.0.0.1:%d", sshPort)
-	daemonReady := make(chan struct{})
-	daemonDone := make(chan error, 1)
-
-	go func() {
-		sshClient := ssh.New(sshAddr,
-			ssh.WithLocalPortForward(ssh.PortForward{LocalPort: daemonPort, RemotePort: 2375}),
-			ssh.WithReady(daemonReady),
-		)
-
-		daemonDone <- sshClient.Run(ctx)
-		cancel()
-	}()
-
-	if err := waitForReady(ctx, daemonReady, daemonDone); err != nil {
-		return err
-	}
-
-	if err := waitForDocker(ctx, daemonPort); err != nil {
-		return err
-	}
-
-	mounts := remotemount.NewManager(ctx, sshAddr, "/data")
+	mounts := remotemount.NewManager(conn, "/data")
 	defer mounts.Close()
 
-	proxyReady := make(chan struct{})
-	proxyDone := make(chan error, 1)
+	listener, err := system.Listen(2375)
 
-	go func() {
-		proxyDone <- dockerproxy.Serve(ctx, fmt.Sprintf("127.0.0.1:%d", proxyPort), fmt.Sprintf("http://127.0.0.1:%d", daemonPort), mounts, proxyReady)
-		cancel()
-	}()
-
-	if err := waitForReady(ctx, proxyReady, proxyDone); err != nil {
+	if err != nil {
 		return err
 	}
 
-	docker := "docker"
+	go func() {
+		cancel(dockerproxy.Serve(ctx, listener, dial, mounts))
+	}()
 
-	// The context name carries the proxy port so concurrent sessions against
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+
+	if err != nil {
+		return err
+	}
+
+	// The context name carries the local port so concurrent sessions against
 	// the same instance each own a distinct context instead of force-removing
 	// each other's.
-	loopContext := fmt.Sprintf("loop-%s-%d", name, proxyPort)
+	loopContext := fmt.Sprintf("loop-%s-%s", name, port)
 
-	val, err := exec.Command(docker, "context", "show").Output()
+	val, err := exec.Command(dockerCommand, "context", "show").Output()
 
 	if err != nil {
 		return fmt.Errorf("could not get current Docker context: %w", err)
 	}
 
-	currentContext := strings.TrimSpace(string(val))
+	previousContext := strings.TrimSpace(string(val))
+
+	// This session owns the port, so a context named after it can only be left
+	// over from one that was killed.
+	if previousContext == loopContext {
+		previousContext = "default"
+	}
+
+	runDocker("context", "rm", "-f", loopContext)
 
 	defer func() {
-		cli.Info("★ Resetting Docker context to '" + currentContext + "'")
+		cli.Infof("★ Resetting Docker context to '%s'", previousContext)
 
-		if currentContext != loopContext {
-			runDocker(docker, "context", "use", currentContext)
-		} else {
-			runDocker(docker, "context", "use", "default")
+		if err := runDocker("context", "use", previousContext); err != nil {
+			cli.Warnf("★ Could not reset Docker context: %v", err)
 		}
 
-		runDocker(docker, "context", "rm", "-f", loopContext)
+		runDocker("context", "rm", "-f", loopContext)
 	}()
 
-	cli.Info("★ Setting Docker context to '" + loopContext + "'")
+	cli.Infof("★ Setting Docker context to '%s'", loopContext)
 
-	if err := runDocker(docker, "context", "create", loopContext, "--docker", fmt.Sprintf("host=tcp://127.0.0.1:%d", proxyPort)); err != nil {
+	if err := runDocker("context", "create", loopContext, "--docker", "host=tcp://"+listener.Addr().String()); err != nil {
 		return err
 	}
 
-	if err := runDocker(docker, "context", "use", loopContext); err != nil {
+	if err := runDocker("context", "use", loopContext); err != nil {
 		return err
+	}
+
+	for _, name := range []string{"DOCKER_HOST", "DOCKER_CONTEXT"} {
+		if os.Getenv(name) != "" {
+			cli.Warnf("★ %s is set and overrides the Docker context", name)
+		}
 	}
 
 	cli.Info("★ Press Ctrl+C to disconnect")
 
-	select {
-	case err := <-sshForwardDone:
-		return errOrContext(ctx, err)
-	case err := <-daemonDone:
-		return errOrContext(ctx, err)
-	case err := <-proxyDone:
-		return errOrContext(ctx, err)
-	case <-ctx.Done():
-		// A failing goroutine sends its error before cancelling ctx, so both
-		// cases may be ready and Go picks randomly. Drain the channels so a
-		// real failure isn't reported as a clean shutdown.
-		return drainErrors(sshForwardDone, daemonDone, proxyDone)
-	}
+	return pod.Wait(ctx)
 }
 
-// drainErrors returns the first real error already buffered in the given
-// channels, ignoring plain cancellation. Non-blocking: on a user-initiated
-// shutdown the goroutines may not have reported (anything) yet.
-func drainErrors(channels ...<-chan error) error {
-	for _, ch := range channels {
-		select {
-		case err := <-ch:
-			if err != nil && !errors.Is(err, context.Canceled) {
-				return err
-			}
-		default:
-		}
-	}
-
-	return nil
-}
-
-func waitForReady(ctx context.Context, ready <-chan struct{}, done <-chan error) error {
-	select {
-	case <-ready:
-		return nil
-	case err := <-done:
-		return errOrContext(ctx, err)
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func errOrContext(ctx context.Context, err error) error {
-	if err != nil {
-		return err
-	}
-
-	return ctx.Err()
-}
-
-func waitForDocker(ctx context.Context, port int) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+// waitForDocker waits for the daemon, which may take a while to start even if
+// its container runs.
+func waitForDocker(ctx context.Context, dial func(ctx context.Context) (net.Conn, error)) error {
+	ctx, cancel := context.WithTimeoutCause(ctx, 30*time.Second, errors.New("timed out waiting for Docker daemon"))
 	defer cancel()
 
 	client := &http.Client{
-		Timeout: 500 * time.Millisecond,
+		Timeout: 5 * time.Second,
+
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return dial(ctx)
+			},
+		},
 	}
 
-	url := fmt.Sprintf("http://127.0.0.1:%d/_ping", port)
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/_ping", nil)
 
 		if err != nil {
 			return err
 		}
 
-		resp, err := client.Do(req)
-
-		if err == nil {
+		if resp, err := client.Do(req); err == nil {
 			resp.Body.Close()
 
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if resp.StatusCode == http.StatusOK {
 				return nil
 			}
 		}
 
 		select {
-		case <-ticker.C:
+		case <-time.After(250 * time.Millisecond):
 		case <-ctx.Done():
-			return fmt.Errorf("timed out waiting for Docker daemon: %w", ctx.Err())
+			return context.Cause(ctx)
 		}
 	}
 }
 
-func runDocker(docker string, args ...string) error {
-	cmd := exec.Command(docker, args...)
+func runDocker(args ...string) error {
+	cmd := exec.Command(dockerCommand, args...)
 
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("docker %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))

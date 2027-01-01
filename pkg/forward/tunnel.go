@@ -40,6 +40,9 @@ type Tunnel struct {
 	// dial opens the multiplexed connection to the pod; tests replace it.
 	dial func() (httpstream.Connection, error)
 
+	// dialFailed, if set, is called when the pod cannot be reached.
+	dialFailed func()
+
 	cancel    context.CancelFunc
 	listeners []net.Listener
 	session   *session
@@ -109,6 +112,15 @@ func (t *Tunnel) Start(ctx context.Context) error {
 		}
 	}
 
+	if err := t.start(ctx); err != nil {
+		// Stop has nothing to clean up for a tunnel that never started.
+		return errors.Join(err, unaliasIP(context.WithoutCancel(ctx), t.address))
+	}
+
+	return nil
+}
+
+func (t *Tunnel) start(ctx context.Context) error {
 	listeners := make([]net.Listener, 0, len(t.ports))
 
 	for _, local := range slices.Sorted(maps.Keys(t.ports)) {
@@ -125,7 +137,17 @@ func (t *Tunnel) Start(ctx context.Context) error {
 		listeners = append(listeners, l)
 	}
 
-	sess := newSession(t.dial, slog.Default().With("namespace", t.namespace, "pod", t.name, "address", t.address))
+	dial := func() (httpstream.Connection, error) {
+		conn, err := t.dial()
+
+		if err != nil && t.dialFailed != nil {
+			t.dialFailed()
+		}
+
+		return conn, err
+	}
+
+	sess := newSession(dial, slog.Default().With("namespace", t.namespace, "pod", t.name, "address", t.address))
 
 	listenCtx, cancel := context.WithCancel(ctx)
 

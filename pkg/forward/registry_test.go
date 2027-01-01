@@ -2,11 +2,17 @@ package forward
 
 import (
 	"context"
+	"errors"
+	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"k8s.io/streaming/pkg/httpstream"
 )
 
 func TestRefreshSkipsTunnelsWithoutPorts(t *testing.T) {
@@ -77,8 +83,7 @@ func TestRefreshHandsOffReplacedTunnels(t *testing.T) {
 		return nil
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 
 	r, err := NewRegistry("Test", nil, nil, nil)
 
@@ -128,7 +133,7 @@ func TestStoreChangesTriggerRefresh(t *testing.T) {
 	store.OnChange(r.Trigger)
 
 	// Many events collapse into one pending trigger and never block.
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		store.set(strconv.Itoa(i), struct{}{})
 	}
 
@@ -142,5 +147,120 @@ func TestStoreChangesTriggerRefresh(t *testing.T) {
 	case <-r.trigger:
 		t.Fatal("triggers were not coalesced")
 	default:
+	}
+}
+
+// A port that is in use on this machine must not take down the tunnels of all
+// the other services, and is tried again later.
+func TestRefreshContinuesAfterFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hosts")
+	t.Setenv("HOSTS_PATH", path)
+
+	aliasIP = func(context.Context, string) error { return nil }
+	unaliasIP = func(context.Context, string) error { return nil }
+
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer busy.Close()
+
+	var log strings.Builder
+
+	r, err := NewRegistry("Test", slog.New(slog.NewTextHandler(&log, nil)), nil, nil)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() {
+		for _, tunnel := range r.tunnels {
+			tunnel.Stop()
+		}
+	}()
+
+	list := func(context.Context) ([]*Tunnel, error) {
+		// Both use the same address on macOS and Windows, where just this one
+		// exists. So they are told apart by name.
+		failing := NewTunnel(nil, "ns", "a", "127.0.0.1", map[int]int{busy.Addr().(*net.TCPAddr).Port: 80}, []string{"failing.ns"})
+		failing.dial = new(fakePod).dial
+
+		working := NewTunnel(nil, "ns", "b", "localhost", map[int]int{freePort(t): 80}, []string{"working.ns"})
+		working.dial = new(fakePod).dial
+
+		return []*Tunnel{failing, working}, nil
+	}
+
+	// Twice, as the problem is likely to last
+	for range 2 {
+		if err := r.refresh(t.Context(), list); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	data, err := os.ReadFile(path)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := string(data); strings.Contains(got, "failing.ns") || !strings.Contains(got, "working.ns") {
+		t.Errorf("got %q", got)
+	}
+
+	if got := strings.Count(log.String(), "could not start tunnel"); got != 1 {
+		t.Errorf("reported %d times:\n%s", got, &log)
+	}
+
+	busy.Close()
+
+	if err := r.refresh(t.Context(), list); err != nil {
+		t.Fatal(err)
+	}
+
+	if data, _ := os.ReadFile(path); !strings.Contains(string(data), "failing.ns") {
+		t.Errorf("not started once the port is free: %q", data)
+	}
+}
+
+// If the pod cannot be reached, it is most likely gone. So look for another one
+// right away.
+func TestDialFailureTriggersRefresh(t *testing.T) {
+	t.Setenv("HOSTS_PATH", filepath.Join(t.TempDir(), "hosts"))
+
+	aliasIP = func(context.Context, string) error { return nil }
+	unaliasIP = func(context.Context, string) error { return nil }
+
+	r, err := NewRegistry("Test", slog.New(slog.DiscardHandler), nil, nil)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	port := freePort(t)
+
+	tunnel := NewTunnel(nil, "ns", "a", "127.0.0.1", map[int]int{port: 80}, []string{"a.ns"})
+	tunnel.dial = func() (httpstream.Connection, error) { return nil, errors.New("pod not found") }
+
+	if err := r.refresh(t.Context(), func(context.Context) ([]*Tunnel, error) { return []*Tunnel{tunnel}, nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	defer tunnel.Stop()
+
+	conn, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer conn.Close()
+
+	select {
+	case <-r.trigger:
+	case <-time.After(5 * time.Second):
+		t.Error("nothing was triggered")
 	}
 }

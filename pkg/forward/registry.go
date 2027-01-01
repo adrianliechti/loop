@@ -31,6 +31,10 @@ type Registry struct {
 
 	tunnels []*Tunnel
 
+	// failed holds the last start error per address, so that one that persists
+	// is reported once instead of on every refresh.
+	failed map[string]string
+
 	trigger chan struct{}
 }
 
@@ -49,6 +53,8 @@ func NewRegistry(section string, logger *slog.Logger, addFunc, deleteFunc func(a
 		addFunc:    addFunc,
 		deleteFunc: deleteFunc,
 
+		failed: make(map[string]string),
+
 		trigger: make(chan struct{}, 1),
 	}, nil
 }
@@ -58,7 +64,10 @@ func NewRegistry(section string, logger *slog.Logger, addFunc, deleteFunc func(a
 // entries are cleaned up even if this one never gets as far as Run.
 func (r *Registry) Reset() {
 	r.hosts.Clear()
-	r.hosts.Flush()
+
+	if err := r.hosts.Flush(); err != nil && r.logger != nil {
+		r.logger.Error("could not remove entries from hosts file", "error", err)
+	}
 }
 
 // Trigger requests a refresh soon, without waiting for the next interval.
@@ -172,6 +181,8 @@ func (r *Registry) refresh(ctx context.Context, list func(ctx context.Context) (
 		}
 	}
 
+	failed := make(map[string]string)
+
 	// Build the new active tunnel set. Reuse the prior tunnel object (keeping
 	// its running goroutine + cancel func) only when the descriptor is
 	// equivalent; otherwise start the new one.
@@ -183,8 +194,18 @@ func (r *Registry) refresh(ctx context.Context, list func(ctx context.Context) (
 			continue
 		}
 
+		// Usually the pod is gone, which the next refresh finds a successor for.
+		t.dialFailed = r.Trigger
+
 		if err := t.Start(ctx); err != nil {
-			result = errors.Join(result, err)
+			// Typically a port that another program on this machine has bound on
+			// all addresses. That is no reason to go without the other tunnels.
+			failed[t.address] = err.Error()
+
+			if r.logger != nil && r.failed[t.address] != err.Error() {
+				r.logger.WarnContext(ctx, "could not start tunnel", "address", t.address, "hosts", t.hosts, "error", err)
+			}
+
 			continue
 		}
 
@@ -198,6 +219,7 @@ func (r *Registry) refresh(ctx context.Context, list func(ctx context.Context) (
 	}
 
 	r.tunnels = next
+	r.failed = failed
 
 	// Do not flush if context is cancelled - let defer cleanup handle it
 	if ctx.Err() != nil {

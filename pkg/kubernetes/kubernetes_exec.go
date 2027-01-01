@@ -16,7 +16,7 @@ func (c *client) PodExec(ctx context.Context, namespace, name, container string,
 
 			Stdin:  stdin != nil,
 			Stdout: stdout != nil,
-			Stderr: stderr != nil,
+			Stderr: stderr != nil && !tty,
 
 			Command: command,
 		}

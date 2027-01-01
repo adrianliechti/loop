@@ -2,8 +2,9 @@ package kubernetes
 
 import (
 	"context"
-	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -17,29 +18,23 @@ import (
 )
 
 // podStream backs PodExec and PodAttach, which drive the two pod subresources
-// that stream stdio over SPDY and differ only in their request options. An
-// empty container defaults to the pod's first one. In interactive mode the local
-// terminal is put in raw mode and its size is mirrored to the remote process.
+// that stream stdio and differ only in their request options. In interactive
+// mode the local terminal is put in raw mode and its size is mirrored to the
+// remote process.
 func (c *client) podStream(ctx context.Context, namespace, name, container, subresource string, interactive bool, stdin io.Reader, stdout, stderr io.Writer, options func(container string) runtime.Object) error {
-	if container == "" {
-		pod, err := c.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+	namespace = c.namespaceOr(namespace)
 
-		if err != nil {
-			return err
-		}
+	container, err := c.containerOr(ctx, namespace, name, container)
 
-		if len(pod.Spec.Containers) == 0 {
-			return fmt.Errorf("pod %s/%s has no containers", namespace, name)
-		}
-
-		container = pod.Spec.Containers[0].Name
+	if err != nil {
+		return err
 	}
 
 	req := c.CoreV1().RESTClient().Post().Resource("pods").Name(name).Namespace(namespace).SubResource(subresource)
 
 	req.VersionedParams(options(container), scheme.ParameterCodec)
 
-	exec, err := remotecommand.NewSPDYExecutor(c.Config(), "POST", req.URL())
+	exec, err := c.createExecutor(req.URL())
 
 	if err != nil {
 		return err
@@ -57,7 +52,43 @@ func (c *client) podStream(ctx context.Context, namespace, name, container, subr
 		return exec.StreamWithContext(ctx, streamOptions)
 	}
 
+	// A terminal has a single output that stderr is part of.
+	streamOptions.Stderr = nil
+
 	return streamWithTerminal(ctx, streamOptions, exec.StreamWithContext)
+}
+
+// containerOr resolves an empty container to the default one of the pod.
+func (c *client) containerOr(ctx context.Context, namespace, name, container string) (string, error) {
+	if container != "" {
+		return container, nil
+	}
+
+	pod, err := c.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+
+	if err != nil {
+		return "", err
+	}
+
+	return DefaultContainer(*pod), nil
+}
+
+// createExecutor prefers WebSockets, which pass through more proxies and load
+// balancers, and falls back to SPDY for servers that do not support them.
+func (c *client) createExecutor(u *url.URL) (remotecommand.Executor, error) {
+	primary, err := remotecommand.NewWebSocketExecutor(c.Config(), http.MethodGet, u.String())
+
+	if err != nil {
+		return nil, err
+	}
+
+	secondary, err := remotecommand.NewSPDYExecutor(c.Config(), http.MethodPost, u)
+
+	if err != nil {
+		return nil, err
+	}
+
+	return remotecommand.NewFallbackExecutor(primary, secondary, shouldFallbackToSPDY)
 }
 
 func streamWithTerminal(ctx context.Context, options remotecommand.StreamOptions, stream func(context.Context, remotecommand.StreamOptions) error) error {

@@ -10,17 +10,24 @@ import (
 	"strings"
 
 	"github.com/adrianliechti/go-cli"
+	"github.com/adrianliechti/loop/internal/pod"
 	"github.com/adrianliechti/loop/pkg/kubernetes"
-	"github.com/adrianliechti/loop/pkg/ssh"
-	"github.com/adrianliechti/loop/pkg/system"
-
-	"github.com/google/uuid"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/rand"
 )
 
-const tunnelImage = "ghcr.io/adrianliechti/loop-tunnel"
+const tunnelImage = pod.TunnelImage
+
+// Forward makes an address reachable from the cluster available on this machine.
+type Forward struct {
+	LocalAddr string
+	LocalPort int
+
+	RemoteAddr string
+	RemotePort int
+}
 
 type RunOptions struct {
 	Namespace string
@@ -31,7 +38,7 @@ type RunOptions struct {
 	Pod       string
 	Container string
 
-	Forwards []ssh.PortForward
+	Forwards []Forward
 
 	// OnCreate can customize the dedicated jump pod before it is created,
 	// including its image pull secrets. It is not called when Pod is set.
@@ -39,7 +46,8 @@ type RunOptions struct {
 }
 
 // Run forwards the local side of each configured forward to hosts reachable
-// from the cluster and blocks until ctx is cancelled or the tunnel fails.
+// from the cluster and blocks until ctx is cancelled or the tunnel fails. Once
+// established, a cancelled tunnel is not an error.
 func Run(ctx context.Context, client kubernetes.Client, options *RunOptions) error {
 	if options == nil {
 		options = new(RunOptions)
@@ -57,170 +65,119 @@ func Run(ctx context.Context, client kubernetes.Client, options *RunOptions) err
 		return errors.New("at least one port forward is required")
 	}
 
-	if options.Pod != "" {
-		return runViaExec(ctx, client, options)
+	// Before anything else, since a port in use is the most likely problem.
+	listeners := make([]net.Listener, 0, len(options.Forwards))
+
+	for _, f := range options.Forwards {
+		l, err := net.Listen("tcp", net.JoinHostPort(f.LocalAddr, strconv.Itoa(f.LocalPort)))
+
+		if err != nil {
+			return err
+		}
+
+		defer l.Close()
+
+		listeners = append(listeners, l)
 	}
 
-	return runViaPod(ctx, client, options)
+	if options.Pod != "" {
+		return runViaExec(ctx, client, options, listeners)
+	}
+
+	return runViaPod(ctx, client, options, listeners)
 }
 
 // runViaPod spins up a dedicated loop-tunnel (sshd) pod and drives local
 // port forwards through it. It reaches whatever is routable from the namespace:
 // cluster IPs, other pods, and egress destinations.
-func runViaPod(ctx context.Context, client kubernetes.Client, options *RunOptions) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+func runViaPod(ctx context.Context, client kubernetes.Client, options *RunOptions, listeners []net.Listener) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 
-	pod := templatePod(options.Namespace, "loop-tunnel-"+uuid.NewString()[0:7], options.Image)
+	p := templatePod(options.Namespace, "loop-tunnel-"+rand.String(7), options.Image)
 
 	if options.OnCreate != nil {
-		if err := options.OnCreate(ctx, client, pod); err != nil {
+		if err := options.OnCreate(ctx, client, p); err != nil {
 			return err
 		}
 	}
 
-	cli.Infof("★ creating tunnel pod %s/%s...", pod.Namespace, pod.Name)
+	cli.Infof("★ Creating tunnel pod (%s/%s)...", p.Namespace, p.Name)
 
-	if err := createPod(ctx, client, pod); err != nil {
+	if err := pod.Create(ctx, client, p); err != nil {
 		return err
 	}
 
 	defer func() {
-		cli.Infof("★ removing tunnel pod %s/%s...", pod.Namespace, pod.Name)
+		cli.Infof("★ Removing tunnel pod (%s/%s)...", p.Namespace, p.Name)
 
-		if err := deletePod(context.Background(), client, pod.Namespace, pod.Name); err != nil {
-			cli.Warnf("★ failed to remove tunnel pod %s/%s: %v", pod.Namespace, pod.Name, err)
+		ctx, cancel := pod.CleanupContext(ctx)
+		defer cancel()
+
+		if err := pod.Delete(ctx, client, p.Namespace, p.Name); err != nil {
+			cli.Warnf("★ Could not remove tunnel pod (%s/%s): %v", p.Namespace, p.Name, err)
 		}
 	}()
 
-	if _, err := client.WaitForPod(ctx, pod.Namespace, pod.Name); err != nil {
+	if _, err := client.WaitForPod(ctx, p.Namespace, p.Name); err != nil {
 		return err
 	}
 
-	sshPort, err := system.FreePort(0)
+	conn, err := pod.ConnectSSH(ctx, cancel, client, p.Namespace, p.Name)
 
 	if err != nil {
 		return err
 	}
 
-	forwardReady := make(chan struct{})
-	forwardDone := make(chan error, 1)
+	defer conn.Close()
 
-	go func() {
-		forwardDone <- client.PodPortForward(ctx, pod.Namespace, pod.Name, "127.0.0.1", map[int]int{sshPort: 22}, forwardReady)
-		cancel()
-	}()
-
-	select {
-	case <-forwardReady:
-	case err := <-forwardDone:
-		return errOrContext(ctx, err)
-	case <-ctx.Done():
-		return ctx.Err()
+	for i, f := range options.Forwards {
+		go conn.Forward(listeners[i], net.JoinHostPort(f.RemoteAddr, strconv.Itoa(f.RemotePort)))
 	}
 
-	sshOptions := make([]ssh.Option, 0, len(options.Forwards)+1)
+	printForwards(options, p.Name)
 
-	for _, f := range options.Forwards {
-		sshOptions = append(sshOptions, ssh.WithLocalPortForward(f))
-	}
-
-	sshReady := make(chan struct{})
-	sshOptions = append(sshOptions, ssh.WithReady(sshReady))
-
-	sshClient := ssh.New(fmt.Sprintf("127.0.0.1:%d", sshPort), sshOptions...)
-
-	sshDone := make(chan error, 1)
-
-	go func() {
-		sshDone <- sshClient.Run(ctx)
-		cancel()
-	}()
-
-	select {
-	case <-sshReady:
-	case err := <-sshDone:
-		return errOrContext(ctx, err)
-	case err := <-forwardDone:
-		return errOrContext(ctx, err)
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-
-	printForwards(options, pod.Name)
-
-	select {
-	case err := <-forwardDone:
-		return errOrContext(ctx, err)
-	case err := <-sshDone:
-		return errOrContext(ctx, err)
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return pod.Wait(ctx)
 }
 
 // runViaExec tunnels through an existing pod without adding anything to it:
 // each accepted connection execs a small proxy in the pod that dials the target
 // from the pod's network namespace. It depends on socat, nc, or bash being
 // present in the target image.
-func runViaExec(ctx context.Context, client kubernetes.Client, options *RunOptions) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+func runViaExec(ctx context.Context, client kubernetes.Client, options *RunOptions, listeners []net.Listener) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 
 	// Fail fast on a wrong pod name and resolve the default container once,
 	// rather than per accepted connection.
-	pod, err := client.CoreV1().Pods(options.Namespace).Get(ctx, options.Pod, metav1.GetOptions{})
+	p, err := client.CoreV1().Pods(options.Namespace).Get(ctx, options.Pod, metav1.GetOptions{})
 
 	if err != nil {
 		return err
 	}
 
 	if options.Container == "" {
-		options.Container = pod.Spec.Containers[0].Name
+		options.Container = kubernetes.DefaultContainer(*p)
 	}
 
-	errs := make(chan error, len(options.Forwards))
-
-	for _, f := range options.Forwards {
-		listener, err := net.Listen("tcp", net.JoinHostPort(f.LocalAddr, strconv.Itoa(f.LocalPort)))
-
-		if err != nil {
-			return err
-		}
-
-		defer listener.Close()
-
-		go func(listener net.Listener, f ssh.PortForward) {
-			errs <- serveExec(ctx, client, options, listener, f)
-		}(listener, f)
+	for i, f := range options.Forwards {
+		go func() {
+			cancel(serveExec(ctx, client, options, listeners[i], f))
+		}()
 	}
 
 	printForwards(options, options.Pod)
 
-	select {
-	case err := <-errs:
-		return errOrContext(ctx, err)
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return pod.Wait(ctx)
 }
 
-func serveExec(ctx context.Context, client kubernetes.Client, options *RunOptions, listener net.Listener, f ssh.PortForward) error {
-	go func() {
-		<-ctx.Done()
-		listener.Close()
-	}()
-
+func serveExec(ctx context.Context, client kubernetes.Client, options *RunOptions, listener net.Listener, f Forward) error {
 	command := proxyCommand(f.RemoteAddr, f.RemotePort)
 
 	for {
 		conn, err := listener.Accept()
 
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-
 			return err
 		}
 
@@ -325,25 +282,11 @@ func templatePod(namespace, name, image string) *corev1.Pod {
 	}
 }
 
-func createPod(ctx context.Context, client kubernetes.Client, pod *corev1.Pod) error {
-	_, err := client.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
-
-	return err
-}
-
-func deletePod(ctx context.Context, client kubernetes.Client, namespace, name string) error {
-	if err := client.CoreV1().Pods(namespace).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !kubernetes.IsNotFound(err) {
-		return err
-	}
-
-	return nil
-}
-
 // ParseTargets parses [localport:]host:port arguments into port forwards:
 // listen on 127.0.0.1 using localport (defaulting to the remote port) and dial
 // host:port from the pod. IPv6 hosts must be enclosed in brackets.
-func ParseTargets(args []string) ([]ssh.PortForward, error) {
-	var result []ssh.PortForward
+func ParseTargets(args []string) ([]Forward, error) {
+	var result []Forward
 
 	seen := map[int]string{}
 
@@ -389,7 +332,7 @@ func ParseTargets(args []string) ([]ssh.PortForward, error) {
 
 		seen[localPort] = arg
 
-		result = append(result, ssh.PortForward{
+		result = append(result, Forward{
 			LocalAddr: "127.0.0.1",
 			LocalPort: localPort,
 
@@ -409,12 +352,4 @@ func parsePort(s string) (int, error) {
 	}
 
 	return port, nil
-}
-
-func errOrContext(ctx context.Context, err error) error {
-	if err != nil {
-		return err
-	}
-
-	return ctx.Err()
 }

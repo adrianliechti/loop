@@ -1,271 +1,187 @@
+// Package ssh is a client for the SSH server of a loop-tunnel container.
 package ssh
 
 import (
 	"context"
+	"errors"
 	"io"
+	"log/slog"
 	"net"
-	"strconv"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 )
 
+const (
+	handshakeTimeout = 15 * time.Second
+
+	// A lost connection, as after a laptop has slept, may otherwise go unnoticed
+	// for minutes or even forever.
+	keepaliveInterval = 15 * time.Second
+	keepaliveTimeout  = 30 * time.Second
+)
+
+// Client is a connection that port forwards and commands share.
 type Client struct {
-	addr string
-
-	username string
-
-	command string
-
-	stdin  io.Reader
-	stdout io.Writer
-	stderr io.Writer
-
-	localPortForwards  []PortForward
-	remotePortForwards []PortForward
-
-	ready chan<- struct{}
+	*ssh.Client
 }
 
-func New(addr string, options ...Option) *Client {
-	c := &Client{
-		addr: addr,
-
-		username: "root",
-	}
-
-	for _, option := range options {
-		option(c)
-	}
-
-	return c
-}
-
-type PortForward struct {
-	LocalAddr string
-	LocalPort int
-
-	RemoteAddr string
-	RemotePort int
-
-	// BoundRemotePort, if non-nil, receives the port the remote side actually
-	// bound before the ready channel is closed. Combined with RemotePort 0 this
-	// lets sshd pick a free port instead of racing other sessions for a fixed
-	// one. The channel must be buffered; only remote forwards report a port.
-	BoundRemotePort chan<- int
-}
-
-type Option func(*Client)
-
-func WithUsername(username string) Option {
-	return func(c *Client) {
-		c.username = username
-	}
-}
-
-func WithStdin(r io.Reader) Option {
-	return func(c *Client) {
-		c.stdin = r
-	}
-}
-
-func WithStdout(w io.Writer) Option {
-	return func(c *Client) {
-		c.stdout = w
-	}
-}
-
-func WithStderr(w io.Writer) Option {
-	return func(c *Client) {
-		c.stderr = w
-	}
-}
-
-func WithCommand(command string) Option {
-	return func(c *Client) {
-		c.command = command
-	}
-}
-
-func WithLocalPortForward(p PortForward) Option {
-	return func(c *Client) {
-		c.localPortForwards = append(c.localPortForwards, withDefaultAddrs(p))
-	}
-}
-
-// WithReady configures a channel that Run closes after the SSH session has
-// been established and every local/remote port forward is actually listening.
-// Callers can use this to delay signalling "ready" downstream (e.g. opening
-// a browser) until the tunnels can actually accept connections.
-func WithReady(ch chan<- struct{}) Option {
-	return func(c *Client) {
-		c.ready = ch
-	}
-}
-
-func WithRemotePortForward(p PortForward) Option {
-	return func(c *Client) {
-		c.remotePortForwards = append(c.remotePortForwards, withDefaultAddrs(p))
-	}
-}
-
-func withDefaultAddrs(p PortForward) PortForward {
-	if p.LocalAddr == "" {
-		p.LocalAddr = "127.0.0.1"
-	}
-
-	if p.RemoteAddr == "" {
-		p.RemoteAddr = "127.0.0.1"
-	}
-
-	return p
-}
-
-func (c *Client) Run(ctx context.Context) error {
+// NewClient establishes an SSH connection over conn, which belongs to the
+// client from then on. It stays open until closed, even if ctx ends.
+//
+// The server is not authenticated, and neither are we: conn has to lead to the
+// right place, which a port-forward of the Kubernetes API does.
+func NewClient(ctx context.Context, conn net.Conn) (*Client, error) {
 	config := &ssh.ClientConfig{
-		User: c.username,
+		User: "root",
 
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 	}
 
-	// Everything below must unblock when ctx is cancelled: a half-open tunnel
-	// (local listener up, backend gone) otherwise wedges the TCP dial, the SSH
-	// handshake, or session setup forever — hanging shutdown paths that use a
-	// bounded context. Closing the underlying conn/client aborts them all.
-	dialer := &net.Dialer{Timeout: 15 * time.Second}
+	handshake, cancel := context.WithTimeoutCause(ctx, handshakeTimeout, errors.New("ssh handshake timed out"))
+	defer cancel()
 
-	conn, err := dialer.DialContext(ctx, "tcp", c.addr)
+	// Closing the connection is what gets a pending handshake to return.
+	stop := context.AfterFunc(handshake, func() { conn.Close() })
 
-	if err != nil {
-		return err
+	c, chans, reqs, err := ssh.NewClientConn(conn, conn.RemoteAddr().String(), config)
+
+	if !stop() {
+		return nil, context.Cause(handshake)
 	}
 
-	stopConn := context.AfterFunc(ctx, func() { conn.Close() })
-
-	sshConn, chans, reqs, err := ssh.NewClientConn(conn, c.addr, config)
-
-	stopConn()
-
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		conn.Close()
+		return nil, err
+	}
+
+	client := &Client{ssh.NewClient(c, chans, reqs)}
+
+	go client.keepalive()
+
+	return client, nil
+}
+
+// keepalive closes the connection if the server stops responding. It returns
+// when the connection ends.
+func (c *Client) keepalive() {
+	closed := make(chan struct{})
+
+	go func() {
+		c.Wait()
+		close(closed)
+	}()
+
+	ticker := time.NewTicker(keepaliveInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+		case <-closed:
+			return
 		}
 
-		return err
+		timeout := time.AfterFunc(keepaliveTimeout, func() {
+			slog.Error("connection lost: ssh server does not respond")
+			c.Close()
+		})
+
+		// The server refuses this unknown request, which is as good an answer.
+		c.SendRequest("keepalive@openssh.com", true, nil)
+
+		timeout.Stop()
 	}
+}
 
-	client := ssh.NewClient(sshConn, chans, reqs)
-
-	defer client.Close()
-
-	stop := context.AfterFunc(ctx, func() { client.Close() })
-	defer stop()
-
-	session, err := client.NewSession()
+// Run executes a command and waits for it. The command is killed when ctx ends.
+func (c *Client) Run(ctx context.Context, command string, stdin io.Reader, stdout, stderr io.Writer) error {
+	session, err := c.NewSession()
 
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-
 		return err
 	}
-
-	session.Stdin = c.stdin
-	session.Stdout = c.stdout
-	session.Stderr = c.stderr
 
 	defer session.Close()
 
-	for _, p := range c.localPortForwards {
-		listener, err := net.Listen("tcp", net.JoinHostPort(p.LocalAddr, strconv.Itoa(p.LocalPort)))
+	session.Stdin = stdin
+	session.Stdout = stdout
+	session.Stderr = stderr
 
-		if err != nil {
-			return err
+	stop := context.AfterFunc(ctx, func() { session.Close() })
+	defer stop()
+
+	if err := session.Run(command); err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
 		}
 
-		defer listener.Close()
-
-		go tunnelConnections(listener, client, net.JoinHostPort(p.RemoteAddr, strconv.Itoa(p.RemotePort)))
+		return err
 	}
 
-	for _, p := range c.remotePortForwards {
-		listener, err := client.Listen("tcp", net.JoinHostPort(p.RemoteAddr, strconv.Itoa(p.RemotePort)))
-
-		if err != nil {
-			return err
-		}
-
-		defer listener.Close()
-
-		if p.BoundRemotePort != nil {
-			p.BoundRemotePort <- listener.Addr().(*net.TCPAddr).Port
-		}
-
-		go tunnelConnections(listener, &net.Dialer{}, net.JoinHostPort(p.LocalAddr, strconv.Itoa(p.LocalPort)))
-	}
-
-	// All port forwards are bound at this point.
-	if c.ready != nil {
-		close(c.ready)
-	}
-
-	if c.command != "" {
-		if err := session.Start(c.command); err != nil {
-			return err
-		}
-
-		done := make(chan error, 1)
-
-		go func() {
-			done <- session.Wait()
-		}()
-
-		select {
-		case err := <-done:
-			return err
-		case <-ctx.Done():
-			session.Close()
-			client.Close()
-			return ctx.Err()
-		}
-	}
-
-	<-ctx.Done()
 	return nil
 }
 
-type dialer interface {
-	Dial(network, addr string) (net.Conn, error)
-}
-
-type listener interface {
-	Accept() (net.Conn, error)
-}
-
-func tunnelConnections(l listener, d dialer, addr string) error {
+// Forward connects everyone who connects to l with an address that the server
+// can reach. It returns when l is closed.
+func (c *Client) Forward(l net.Listener, addr string) error {
 	for {
 		conn, err := l.Accept()
 
-		if err != nil {
-			return err
+		if errors.Is(err, net.ErrClosed) {
+			return nil
 		}
 
-		go tunnelConnection(conn, d, addr)
+		if err != nil {
+			// Such as too many open files. Others may close theirs.
+			slog.Error("could not accept connection", "address", l.Addr(), "error", err)
+			time.Sleep(time.Second)
+
+			continue
+		}
+
+		go func() {
+			defer conn.Close()
+
+			remote, err := c.Dial("tcp", addr)
+
+			if err != nil {
+				slog.Warn("could not forward connection", "target", addr, "error", err)
+				return
+			}
+
+			defer remote.Close()
+
+			pipe(conn, remote)
+		}()
 	}
 }
 
-func tunnelConnection(c net.Conn, d dialer, addr string) {
-	defer c.Close()
+// pipe copies in both directions until both sides are done. The end of one
+// direction is passed on as a half-close instead of closing the connection:
+// "docker run -i" and plain protocols like "send, shutdown, read the reply"
+// keep reading after they have finished writing.
+func pipe(a, b net.Conn) {
+	var wg sync.WaitGroup
 
-	conn, err := d.Dial("tcp", addr)
+	for _, dir := range [][2]net.Conn{{a, b}, {b, a}} {
+		wg.Go(func() {
+			dst, src := dir[0], dir[1]
 
-	if err != nil {
-		return
+			_, err := io.Copy(dst, src)
+
+			if half, ok := dst.(interface{ CloseWrite() error }); ok && err == nil {
+				if half.CloseWrite() == nil {
+					return
+				}
+			}
+
+			// Nothing more can be exchanged, so unblock the other direction.
+			a.Close()
+			b.Close()
+		})
 	}
 
-	defer conn.Close()
-
-	go io.Copy(conn, c)
-	io.Copy(c, conn)
+	wg.Wait()
 }
