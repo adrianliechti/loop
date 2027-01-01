@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -53,6 +54,29 @@ func TestRun(t *testing.T) {
 
 		if got := strings.Fields(l.stdout.String()); len(got) != 40000 || got[39999] != "40000" {
 			t.Errorf("got %d lines", len(got))
+		}
+	})
+
+	// Some of it is printed while the program attaches to the container.
+	t.Run("output from the start", func(t *testing.T) {
+		t.Parallel()
+
+		l := run(t, "", alpineImage, "--", "sh", "-c", "for i in $(seq 200); do echo $i; sleep 0.01; done; sleep 1; echo end")
+
+		if code := l.wait(); code != 0 {
+			t.Errorf("got exit code %d", code)
+		}
+
+		got := strings.Fields(l.stdout.String())
+
+		if len(got) != 201 || got[200] != "end" {
+			t.Fatalf("got %d lines: %v", len(got), got)
+		}
+
+		for i, line := range got[:200] {
+			if line != strconv.Itoa(i+1) {
+				t.Fatalf("got %s as line %d", line, i+1)
+			}
 		}
 	})
 
@@ -218,11 +242,13 @@ func TestBuild(t *testing.T) {
 
 	registry := "registry." + namespace + ".svc:5000"
 
-	build := func(tag string, args ...string) *loop {
-		return start(t, nil, nil, append([]string{"build", "-n", namespace, "--insecure", "--image", registry + "/app:" + tag}, args...)...)
+	build := func(tag, password string, args ...string) *loop {
+		return start(t, []string{"LOOP_REGISTRY_USERNAME=user", "LOOP_REGISTRY_PASSWORD=" + password}, nil, append([]string{"build", "-n", namespace, "--insecure", "--image", registry + "/app:" + tag}, args...)...)
 	}
 
-	good, bad := build("1", dir), build("2", "-f", "deploy/Dockerfile.bad", dir)
+	good := build("1", "secret", dir)
+	bad := build("2", "secret", "-f", "deploy/Dockerfile.bad", dir)
+	denied := build("3", "wrong", dir)
 
 	if code := good.wait(); code != 0 {
 		t.Errorf("got exit code %d", code)
@@ -232,12 +258,16 @@ func TestBuild(t *testing.T) {
 		t.Error("no error for a build that fails")
 	}
 
+	if code := denied.wait(); code == 0 {
+		t.Error("no error for a wrong password")
+	}
+
 	port := freePort(t)
 
 	l := start(t, nil, nil, "tunnel", "-n", namespace, fmt.Sprintf("%d:registry:5000", port))
 	l.until("Press Ctrl+C")
 
-	if got, err := get(fmt.Sprintf("http://127.0.0.1:%d/v2/app/tags/list", port)); err != nil || strings.TrimSpace(got) != `{"name":"app","tags":["1"]}` {
+	if got, err := get(fmt.Sprintf("http://user:secret@127.0.0.1:%d/v2/app/tags/list", port)); err != nil || strings.TrimSpace(got) != `{"name":"app","tags":["1"]}` {
 		t.Errorf("got %q, %v", got, err)
 	}
 

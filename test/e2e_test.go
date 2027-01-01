@@ -113,7 +113,8 @@ func setup(m *testing.M) (int, error) {
 	return m.Run(), nil
 }
 
-// The port of the web server has a name, which the program has to look up.
+// The port of the web server has a name, which the program has to look up. The
+// registry only lets in "user" with the password "secret".
 const fixtures = `
 apiVersion: v1
 kind: Service
@@ -149,6 +150,12 @@ spec:
         readinessProbe: {httpGet: {path: /, port: http}, periodSeconds: 1}
 ---
 apiVersion: v1
+kind: ConfigMap
+metadata: {name: registry}
+data:
+  htpasswd: "user:$2a$05$hikznqllplt1vMh96xOL0eT6IqHf4cvVsAELFozD2qaQNTRhs6Ch6"
+---
+apiVersion: v1
 kind: Service
 metadata: {name: registry}
 spec:
@@ -168,7 +175,13 @@ spec:
       containers:
       - name: registry
         image: ` + registryImage + `
-        readinessProbe: {httpGet: {path: /v2/, port: 5000}, periodSeconds: 1}
+        env:
+        - {name: REGISTRY_AUTH, value: htpasswd}
+        - {name: REGISTRY_AUTH_HTPASSWD_REALM, value: test}
+        - {name: REGISTRY_AUTH_HTPASSWD_PATH, value: /auth/htpasswd}
+        volumeMounts: [{name: auth, mountPath: /auth}]
+        readinessProbe: {tcpSocket: {port: 5000}, periodSeconds: 1}
+      volumes: [{name: auth, configMap: {name: registry}}]
 `
 
 // loop is a running instance of the program.

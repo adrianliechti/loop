@@ -92,8 +92,7 @@ func (c *client) createExecutor(u *url.URL) (remotecommand.Executor, error) {
 }
 
 func streamWithTerminal(ctx context.Context, options remotecommand.StreamOptions, stream func(context.Context, remotecommand.StreamOptions) error) error {
-	in, _ := options.Stdin.(*os.File)
-	out, _ := options.Stdout.(*os.File)
+	in, out := terminalOf(options.Stdin), terminalOf(options.Stdout)
 
 	// Let the stream unwind on termination so its deferred cleanup restores
 	// the terminal and stops the size queue even on a failed connection.
@@ -104,6 +103,19 @@ func streamWithTerminal(ctx context.Context, options remotecommand.StreamOptions
 		options.TerminalSizeQueue = terminalSizeQueue(tty.WatchSize(ctx, out, in))
 		return stream(ctx, options)
 	})
+}
+
+// terminalOf returns the file of a stream, which may also be a wrapper that has
+// a method for it.
+func terminalOf(stream any) *os.File {
+	switch s := stream.(type) {
+	case *os.File:
+		return s
+	case interface{ File() *os.File }:
+		return s.File()
+	}
+
+	return nil
 }
 
 type terminalSizeQueue <-chan tty.Size

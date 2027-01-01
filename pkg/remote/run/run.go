@@ -2,7 +2,6 @@ package run
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,7 +10,6 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"time"
 
 	"github.com/adrianliechti/go-cli"
 	"github.com/adrianliechti/loop/internal/pod"
@@ -172,7 +170,13 @@ func Run(ctx context.Context, client kubernetes.Client, container *Container, op
 	}()
 
 	if len(p.Spec.InitContainers) > 0 {
-		close, err := connectTunnel(ctx, cancel, client, p, container, options, listeners)
+		lost := func(err error) {
+			if !ended(ctx, client, p) {
+				cancel(err)
+			}
+		}
+
+		close, err := connectTunnel(ctx, lost, client, p, container, options, listeners)
 
 		if err != nil {
 			return err
@@ -233,112 +237,6 @@ func closeAll(listeners []net.Listener) {
 	for _, l := range listeners {
 		l.Close()
 	}
-}
-
-// attach connects the local streams to the main container and returns its exit
-// status.
-func attach(ctx context.Context, client kubernetes.Client, p *corev1.Pod, container *Container) error {
-	out := &countingWriter{w: container.Stdout}
-
-	// Whatever the container has printed so far is not replayed on attach. The
-	// log does not tell errors from other output, as with "kubectl run".
-	printLogs(ctx, client, p, out)
-
-	if terminated(p) != nil {
-		return exitStatus(ctx, client, p)
-	}
-
-	logged := out.n
-	err := client.PodAttach(ctx, p.Namespace, p.Name, mainContainer, container.TTY, container.Stdin, stdout(out), container.Stderr)
-
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
-	}
-
-	status := exitStatus(ctx, client, p)
-
-	// It may also end right before we attach, which then either fails or has
-	// nothing to offer. The log is complete by now, so get the rest from there.
-	if _, exited := errors.AsType[*ExitError](status); (status == nil || exited) && out.n == logged {
-		printLogs(ctx, client, p, &countingWriter{w: container.Stdout, skip: logged})
-		return status
-	}
-
-	return cmp.Or(err, status)
-}
-
-func printLogs(ctx context.Context, client kubernetes.Client, p *corev1.Pod, out *countingWriter) {
-	if out.w == nil {
-		return
-	}
-
-	// Best effort: there is no log yet if the container has only just started.
-	client.PodLogs(ctx, p.Namespace, p.Name, mainContainer, false, out)
-}
-
-// exitStatus returns an error if the main container has failed, waiting a
-// moment for the cluster to take note of its end.
-func exitStatus(ctx context.Context, client kubernetes.Client, p *corev1.Pod) error {
-	ctx, cancel := context.WithTimeoutCause(ctx, 10*time.Second, errors.New("container did not report an exit code"))
-	defer cancel()
-
-	for {
-		if state := terminated(p); state != nil {
-			if state.ExitCode != 0 {
-				return &ExitError{Code: int(state.ExitCode)}
-			}
-
-			return nil
-		}
-
-		select {
-		case <-time.After(200 * time.Millisecond):
-		case <-ctx.Done():
-			return context.Cause(ctx)
-		}
-
-		current, err := client.CoreV1().Pods(p.Namespace).Get(ctx, p.Name, metav1.GetOptions{})
-
-		if err != nil {
-			return err
-		}
-
-		p = current
-	}
-}
-
-func terminated(p *corev1.Pod) *corev1.ContainerStateTerminated {
-	return kubernetes.ContainerState(*p, mainContainer).Terminated
-}
-
-// stdout keeps a missing writer nil, which tells the server not to send any.
-func stdout(out *countingWriter) io.Writer {
-	if out.w == nil {
-		return nil
-	}
-
-	return out
-}
-
-// countingWriter counts what passes through, after dropping the first skip bytes.
-type countingWriter struct {
-	w    io.Writer
-	n    int64
-	skip int64
-}
-
-func (c *countingWriter) Write(p []byte) (int, error) {
-	size := len(p)
-	c.n += int64(size)
-
-	drop := min(c.skip, int64(size))
-	c.skip -= drop
-
-	if _, err := c.w.Write(p[drop:]); err != nil {
-		return 0, err
-	}
-
-	return size, nil
 }
 
 func templatePod(container *Container, options *RunOptions) *corev1.Pod {
@@ -476,7 +374,7 @@ func volumePath(index int) string {
 // connectTunnel sets up the ports and volumes and lets the main container start
 // then. They stay available until the returned function is called. If they fail
 // before that, it calls cancel.
-func connectTunnel(ctx context.Context, cancel context.CancelCauseFunc, client kubernetes.Client, p *corev1.Pod, container *Container, options *RunOptions, listeners []net.Listener) (func(), error) {
+func connectTunnel(ctx context.Context, lost context.CancelCauseFunc, client kubernetes.Client, p *corev1.Pod, container *Container, options *RunOptions, listeners []net.Listener) (func(), error) {
 	// Older versions ignore the unknown field and would wait for it to end.
 	if p.Spec.InitContainers[0].RestartPolicy == nil {
 		return nil, errors.New("ports and volumes require Kubernetes 1.29 or later")
@@ -486,7 +384,7 @@ func connectTunnel(ctx context.Context, cancel context.CancelCauseFunc, client k
 		return nil, err
 	}
 
-	conn, err := pod.ConnectSSH(ctx, cancel, client, p.Namespace, p.Name)
+	conn, err := pod.ConnectSSH(ctx, lost, client, p.Namespace, p.Name)
 
 	if err != nil {
 		return nil, err

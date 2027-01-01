@@ -39,8 +39,9 @@ jobs:
       - run: go vet -tags integration ./test
       - run: kind create cluster --wait 2m
 
-      # "connect" adds addresses and has to be root for that.
-      - run: sudo -E env "PATH=$PATH" go test -tags integration -timeout 15m -v ./test
+      # "connect" adds addresses and has to be root for that. The kubeconfig is in
+      # the home directory.
+      - run: sudo -E env "PATH=$PATH" "HOME=$HOME" go test -tags integration -timeout 15m -v ./test
 
       - name: State of the cluster
         if: failure()

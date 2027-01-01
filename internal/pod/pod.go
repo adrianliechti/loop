@@ -7,7 +7,6 @@
 package pod
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -106,7 +105,12 @@ func ConnectSSH(ctx context.Context, cancel context.CancelCauseFunc, client kube
 		}
 
 		go func() {
-			cancel(cmp.Or(c.Wait(), errors.New("connection to pod lost")))
+			if err := c.Wait(); err != nil {
+				cancel(fmt.Errorf("connection to pod lost: %w", err))
+				return
+			}
+
+			cancel(errors.New("connection to pod lost"))
 		}()
 
 		return c, nil

@@ -52,6 +52,8 @@ type Client interface {
 	ServiceAddress(ctx context.Context, namespace, name string) (string, error)
 	ServicePortForward(ctx context.Context, namespace, name, address string, ports map[int]int, readyChan chan struct{}) error
 
+	// PodExec and PodAttach use the terminal of this machine if tty is set. The
+	// streams have to be files for that, or have a method "File() *os.File".
 	PodExec(ctx context.Context, namespace, name, container string, command []string, tty bool, stdin io.Reader, stdout, stderr io.Writer) error
 	PodAttach(ctx context.Context, namespace, name, container string, tty bool, stdin io.Reader, stdout, stderr io.Writer) error
 	PodLogs(ctx context.Context, namespace, name, container string, follow bool, stdout io.Writer) error
