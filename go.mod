@@ -3,7 +3,7 @@ module github.com/adrianliechti/loop
 go 1.27.0
 
 require (
-	github.com/adrianliechti/go-cli v0.2.1
+	github.com/adrianliechti/go-cli v0.2.2-0.20270101105737-1a4c8928eae9
 	github.com/lmittmann/tint v1.2.1
 	golang.org/x/crypto v0.62.0
 	golang.org/x/sys v0.51.0

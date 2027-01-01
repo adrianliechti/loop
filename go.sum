@@ -1,5 +1,5 @@
-github.com/adrianliechti/go-cli v0.2.1 h1:WbL1uvHtYVBGnQJCTnKe1hSprm9szBHltY8+LGJvyQ8=
-github.com/adrianliechti/go-cli v0.2.1/go.mod h1:yUc+Nguq7Wsn+DbY+b2pxF9NbW95o7fvcsGHDxahECQ=
+github.com/adrianliechti/go-cli v0.2.2-0.20270101105737-1a4c8928eae9 h1:zXEO6Nz/CfCe7bxZpEUEQS/urqLvH9IX+hHbeMIvUxw=
+github.com/adrianliechti/go-cli v0.2.2-0.20270101105737-1a4c8928eae9/go.mod h1:yUc+Nguq7Wsn+DbY+b2pxF9NbW95o7fvcsGHDxahECQ=
 github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5 h1:0CwZNZbxp69SHPdPJAN/hZIm0C4OItdklCFmMRWYpio=
 github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5/go.mod h1:wHh0iHkYZB8zMSxRWpUBQtwG5a7fFgvEO+odwuTv2gs=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
