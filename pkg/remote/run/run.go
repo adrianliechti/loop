@@ -240,7 +240,8 @@ func closeAll(listeners []net.Listener) {
 func attach(ctx context.Context, client kubernetes.Client, p *corev1.Pod, container *Container) error {
 	out := &countingWriter{w: container.Stdout}
 
-	// Whatever the container has printed so far is not replayed on attach.
+	// Whatever the container has printed so far is not replayed on attach. The
+	// log does not tell errors from other output, as with "kubectl run".
 	printLogs(ctx, client, p, out)
 
 	if terminated(p) != nil {

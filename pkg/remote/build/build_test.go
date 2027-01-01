@@ -66,7 +66,7 @@ type builder struct {
 	fail error
 }
 
-func newBuilder() *builder {
+func newBuilder(t *testing.T) *builder {
 	b := &builder{Client: kubetest.New()}
 
 	b.Exec = func(container string, command []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -96,6 +96,11 @@ func newBuilder() *builder {
 		case strings.Contains(script, "config.json"):
 			data, _ := io.ReadAll(stdin)
 			b.config = string(data)
+
+			// Or busybox would cut the file off, see CreateFileInPod.
+			if !strings.HasSuffix(script, "; exit $?") {
+				t.Errorf("shell does not outlive cat: %s", script)
+			}
 		}
 
 		return nil
@@ -148,7 +153,7 @@ func TestRun(t *testing.T) {
 		{"with its own ignore file", "deploy/Dockerfile.dev", []string{"deploy", "deploy/Dockerfile.dev", "deploy/Dockerfile.dev.dockerignore", "main.go"}, "/deploy", "Dockerfile.dev"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			b := newBuilder()
+			b := newBuilder(t)
 
 			image, _ := ParseImage("registry:5000/me/app:1")
 			image.Insecure = true
@@ -197,7 +202,7 @@ func TestRunCredentials(t *testing.T) {
 	dir := project(t, map[string]string{"Dockerfile": ""})
 
 	for name, registry := range map[string]string{"ghcr.io/me/app": "ghcr.io", "me/app": "https://index.docker.io/v1/"} {
-		b := newBuilder()
+		b := newBuilder(t)
 
 		image, _ := ParseImage(name)
 		image.Username, image.Password = "me", "secret"
@@ -245,7 +250,7 @@ func TestRunInvalid(t *testing.T) {
 		"dockerfile by path":    {dir, "/Dockerfile"},
 		"invalid .dockerignore": {filepath.Join(dir, "bad"), ""},
 	} {
-		b := newBuilder()
+		b := newBuilder(t)
 
 		b.Start = func(*corev1.Pod) error {
 			t.Errorf("%s: a pod was created", name)
@@ -261,7 +266,7 @@ func TestRunInvalid(t *testing.T) {
 func TestRunFailure(t *testing.T) {
 	dir := project(t, map[string]string{"Dockerfile": ""})
 
-	b := newBuilder()
+	b := newBuilder(t)
 	b.fail = errors.New("no")
 
 	if err := Run(t.Context(), b, Image{Name: "a"}, dir, "", nil); !errors.Is(err, b.fail) {
@@ -285,7 +290,7 @@ func TestRunUnreadableFile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := Run(t.Context(), newBuilder(), Image{Name: "a"}, dir, "", nil); !errors.Is(err, os.ErrPermission) {
+	if err := Run(t.Context(), newBuilder(t), Image{Name: "a"}, dir, "", nil); !errors.Is(err, os.ErrPermission) {
 		t.Errorf("got %v", err)
 	}
 }

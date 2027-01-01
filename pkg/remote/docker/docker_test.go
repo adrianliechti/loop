@@ -58,6 +58,13 @@ func TestListAndDelete(t *testing.T) {
 	objects := slices.Concat(daemon("mine", "one", 1), daemon("mine", "two", 0), daemon("other", "three", 1))
 	objects = append(objects, &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "mine"}})
 
+	// Just deleted, but its pod has not ended yet
+	now := metav1.Now()
+
+	objects = append(objects, &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "old", Namespace: "mine", Labels: resourceLabels("old"), DeletionTimestamp: &now, Finalizers: []string{"kubernetes.io/pvc-protection"},
+	}})
+
 	client := kubetest.New(objects...)
 
 	names := func(namespace string) string {
@@ -95,6 +102,10 @@ func TestListAndDelete(t *testing.T) {
 
 	if err := Delete(t.Context(), client, "", "three"); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Errorf("got %v for one of another namespace", err)
+	}
+
+	if err := Delete(t.Context(), client, "", "old"); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Errorf("got %v for one that is already deleted", err)
 	}
 
 	client.Set.ClearActions()

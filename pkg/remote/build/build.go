@@ -247,7 +247,8 @@ func Run(ctx context.Context, client kubernetes.Client, image Image, dir, file s
 			return err
 		}
 
-		command := []string{"sh", "-c", "umask 077 && mkdir -p /home/user/.docker && cat > /home/user/.docker/config.json"}
+		// See CreateFileInPod for why this needs the exit.
+		command := []string{"sh", "-c", "umask 077 && mkdir -p /home/user/.docker && cat > /home/user/.docker/config.json; exit $?"}
 
 		if err := client.PodExec(ctx, p.Namespace, p.Name, container, command, false, bytes.NewReader(data), options.Stdout, options.Stderr); err != nil {
 			return err

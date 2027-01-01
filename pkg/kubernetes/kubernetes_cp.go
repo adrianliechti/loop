@@ -16,7 +16,12 @@ func (c *client) ReadFileInPod(ctx context.Context, namespace, name, container, 
 func (c *client) CreateFileInPod(ctx context.Context, namespace, name, container, containerPath string, r io.Reader) error {
 	// The paths are arguments and not part of the script, which needs no quoting
 	// that way. A redirection also works where /dev/stdin cannot be opened again.
-	script := `mkdir -p -- "$1" && cat > "$2"`
+	//
+	// The exit matters: the shell of busybox would otherwise replace itself by
+	// cat, leaving nobody with the output of the container open. To containerd,
+	// that is the end of the input as well, so the file would be cut off without
+	// any error.
+	script := `mkdir -p -- "$1" && cat > "$2"; exit $?`
 
 	return c.podCommand(ctx, namespace, name, container, []string{"sh", "-c", script, "sh", path.Dir(containerPath), containerPath}, r, nil)
 }

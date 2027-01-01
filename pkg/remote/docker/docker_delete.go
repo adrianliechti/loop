@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/adrianliechti/go-cli"
 	"github.com/adrianliechti/loop/pkg/kubernetes"
+
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -28,7 +31,8 @@ func Delete(ctx context.Context, client kubernetes.Client, namespace, name strin
 	var result error
 
 	// Deleting a collection succeeds even if it is empty, so tell a mistyped
-	// name apart. Volumes may be left over from an earlier, incomplete deletion.
+	// name apart. Volumes may be left over from an earlier, incomplete deletion,
+	// but those that only wait for their pod to end are as good as gone.
 	statefulsets, err := client.AppsV1().StatefulSets(namespace).List(ctx, listOptions)
 
 	if err != nil {
@@ -40,6 +44,10 @@ func Delete(ctx context.Context, client kubernetes.Client, namespace, name strin
 	if err != nil {
 		return err
 	}
+
+	volumes.Items = slices.DeleteFunc(volumes.Items, func(v corev1.PersistentVolumeClaim) bool {
+		return v.DeletionTimestamp != nil
+	})
 
 	if len(statefulsets.Items) == 0 && len(volumes.Items) == 0 {
 		return fmt.Errorf("docker instance %q not found in namespace %q", name, namespace)
